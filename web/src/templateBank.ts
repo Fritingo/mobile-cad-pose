@@ -13,7 +13,28 @@ const LBT1_MAGIC = [0x4c, 0x42, 0x54, 0x31]; // "LBT1"
 const f32View = new Float32Array(1);
 const u32View = new Uint32Array(f32View.buffer);
 
-function float32ToFloat16(val: number): number {
+let f16ToF32Lut: Float32Array | null = null;
+
+function getFloat16Lut(): Float32Array {
+  if (f16ToF32Lut) return f16ToF32Lut;
+  const lut = new Float32Array(65536);
+  for (let h = 0; h < 65536; h++) {
+    const s = (h & 0x8000) >> 15;
+    const e = (h & 0x7c00) >> 10;
+    const f = h & 0x03ff;
+    if (e === 0) {
+      lut[h] = (s ? -1 : 1) * Math.pow(2, -14) * (f / 1024);
+    } else if (e === 0x1f) {
+      lut[h] = f ? NaN : (s ? -1 : 1) * Infinity;
+    } else {
+      lut[h] = (s ? -1 : 1) * Math.pow(2, e - 15) * (1 + f / 1024);
+    }
+  }
+  f16ToF32Lut = lut;
+  return lut;
+}
+
+export function float32ToFloat16(val: number): number {
   f32View[0] = val;
   const x = u32View[0];
   let bits = (x >> 16) & 0x8000;
@@ -35,17 +56,8 @@ function float32ToFloat16(val: number): number {
   return bits;
 }
 
-function float16ToFloat32(h: number): number {
-  const s = (h & 0x8000) >> 15;
-  const e = (h & 0x7c00) >> 10;
-  const f = h & 0x03ff;
-  if (e === 0) {
-    return (s ? -1 : 1) * Math.pow(2, -14) * (f / 1024);
-  }
-  if (e === 0x1f) {
-    return f ? NaN : (s ? -1 : 1) * Infinity;
-  }
-  return (s ? -1 : 1) * Math.pow(2, e - 15) * (1 + f / 1024);
+export function float16ToFloat32(h: number): number {
+  return getFloat16Lut()[h & 0xffff];
 }
 
 /**
@@ -88,6 +100,7 @@ export function serializeTemplateBankBinary(views: TemplateViewEntry[]): ArrayBu
 
 /**
  * Deserialize compact "LBT1" binary template bank into TemplateViewEntry[].
+ * Uses a precomputed 64K Float16->Float32 lookup table for fast mobile loading.
  */
 export function deserializeTemplateBankBinary(buf: ArrayBuffer): TemplateViewEntry[] {
   const bytes = new Uint8Array(buf);
@@ -101,26 +114,35 @@ export function deserializeTemplateBankBinary(buf: ArrayBuffer): TemplateViewEnt
     throw new Error('Invalid LBT1 template bank header');
   }
   const dv = new DataView(buf);
+  const lut = getFloat16Lut();
   const viewCount = dv.getUint32(4, true);
-  const views: TemplateViewEntry[] = [];
+  const views: TemplateViewEntry[] = new Array(viewCount);
   let offset = 8;
 
   for (let vi = 0; vi < viewCount; vi++) {
+    if (offset + 4 > bytes.byteLength) {
+      throw new Error(`Truncated LBT1 template bank at view ${vi}`);
+    }
     const numValid = dv.getUint32(offset, true);
     offset += 4;
     const ptsCount = numValid * 3;
+    const tokCount = numValid * EMBED_DIM;
+    const neededBytes = ptsCount * 4 + tokCount * 2;
+    if (offset + neededBytes > bytes.byteLength) {
+      throw new Error(`Truncated LBT1 view payload at view ${vi}`);
+    }
+
     const points3d = new Float32Array(ptsCount);
     for (let i = 0; i < ptsCount; i++) {
       points3d[i] = dv.getFloat32(offset, true);
       offset += 4;
     }
-    const tokCount = numValid * EMBED_DIM;
     const tokens = new Float32Array(tokCount);
     for (let i = 0; i < tokCount; i++) {
-      tokens[i] = float16ToFloat32(dv.getUint16(offset, true));
+      tokens[i] = lut[dv.getUint16(offset, true)];
       offset += 2;
     }
-    views.push({ tokens, points3d, numValid });
+    views[vi] = { tokens, points3d, numValid };
   }
   return views;
 }
@@ -218,30 +240,30 @@ export async function buildTemplateBank(
       }
       return { views: cached.views, fromCache: true, source: 'indexeddb' };
     }
+  }
 
-    if (prebuiltTemplateUrl) {
-      try {
-        const resp = await fetch(prebuiltTemplateUrl);
-        if (resp.ok) {
-          const buf = await resp.arrayBuffer();
-          const views = deserializeTemplateBankBinary(buf);
-          if (views.length > 0) {
-            await worker.call('clear_templates', {});
-            for (let i = 0; i < views.length; i++) {
-              const v = views[i];
-              await worker.call('add_template_view', {
-                tokens: v.tokens,
-                points3d: v.points3d,
-                numValid: v.numValid,
-              });
-              onProgress?.(i + 1, views.length);
-            }
-            return { views, fromCache: true, source: 'prebuilt' };
+  if (prebuiltTemplateUrl) {
+    try {
+      const resp = await fetch(prebuiltTemplateUrl);
+      if (resp.ok) {
+        const buf = await resp.arrayBuffer();
+        const views = deserializeTemplateBankBinary(buf);
+        if (views.length > 0) {
+          await worker.call('clear_templates', {});
+          for (let i = 0; i < views.length; i++) {
+            const v = views[i];
+            await worker.call('add_template_view', {
+              tokens: v.tokens,
+              points3d: v.points3d,
+              numValid: v.numValid,
+            });
+            onProgress?.(i + 1, views.length);
           }
+          return { views, fromCache: true, source: 'prebuilt' };
         }
-      } catch (err) {
-        console.warn('[templateBank] Prebuilt template fetch failed, falling back to live build:', err);
       }
+    } catch (err) {
+      console.warn('[templateBank] Prebuilt template fetch failed, falling back to live build:', err);
     }
   }
 
@@ -308,113 +330,115 @@ export async function buildTemplateBank(
 
   await worker.call('clear_templates', {});
 
-  for (let batchStart = 0; batchStart < directions.length; batchStart += BATCH_SIZE) {
-    const batchEnd = Math.min(batchStart + BATCH_SIZE, directions.length);
-    const batchCount = batchEnd - batchStart;
-    const batchRgba = new Uint8Array(batchCount * singleViewBytes);
-    const batchDepths: Uint8Array[] = [];
-    const batchInvCams: THREE.Matrix4[] = [];
+  try {
+    for (let batchStart = 0; batchStart < directions.length; batchStart += BATCH_SIZE) {
+      const batchEnd = Math.min(batchStart + BATCH_SIZE, directions.length);
+      const batchCount = batchEnd - batchStart;
+      const batchRgba = new Uint8Array(batchCount * singleViewBytes);
+      const batchDepths: Uint8Array[] = [];
+      const batchInvCams: THREE.Matrix4[] = [];
 
-    for (let j = 0; j < batchCount; j++) {
-      const dir = directions[batchStart + j];
-      camera.position.copy(dir).multiplyScalar(camDist);
-      camera.up.set(0, Math.abs(dir.y) > 0.95 ? 0 : 1, Math.abs(dir.y) > 0.95 ? 1 : 0);
-      camera.lookAt(0, 0, 0);
-      camera.updateMatrixWorld(true);
+      for (let j = 0; j < batchCount; j++) {
+        const dir = directions[batchStart + j];
+        camera.position.copy(dir).multiplyScalar(camDist);
+        camera.up.set(0, Math.abs(dir.y) > 0.95 ? 0 : 1, Math.abs(dir.y) > 0.95 ? 1 : 0);
+        camera.lookAt(0, 0, 0);
+        camera.updateMatrixWorld(true);
 
-      // 1. Render RGB on neutral studio gray
-      scene.overrideMaterial = null;
-      renderer.setRenderTarget(rgbTarget);
-      renderer.setClearColor(0x6b7280, 1.0);
-      renderer.clear();
-      renderer.render(scene, camera);
-      renderer.readRenderTargetPixels(rgbTarget, 0, 0, TEMPLATE_SIZE, TEMPLATE_SIZE, rgbPixels);
+        // 1. Render RGB on neutral studio gray
+        scene.overrideMaterial = null;
+        renderer.setRenderTarget(rgbTarget);
+        renderer.setClearColor(0x6b7280, 1.0);
+        renderer.clear();
+        renderer.render(scene, camera);
+        renderer.readRenderTargetPixels(rgbTarget, 0, 0, TEMPLATE_SIZE, TEMPLATE_SIZE, rgbPixels);
 
-      // 2. Render linear depth (positive OpenCV Z)
-      scene.overrideMaterial = depthMat;
-      renderer.setRenderTarget(depthTarget);
-      renderer.setClearColor(0x000000, 0);
-      renderer.clear();
-      renderer.render(scene, camera);
-      renderer.readRenderTargetPixels(depthTarget, 0, 0, TEMPLATE_SIZE, TEMPLATE_SIZE, depthPixels);
-      renderer.setRenderTarget(null);
+        // 2. Render linear depth (positive OpenCV Z)
+        scene.overrideMaterial = depthMat;
+        renderer.setRenderTarget(depthTarget);
+        renderer.setClearColor(0x000000, 0);
+        renderer.clear();
+        renderer.render(scene, camera);
+        renderer.readRenderTargetPixels(depthTarget, 0, 0, TEMPLATE_SIZE, TEMPLATE_SIZE, depthPixels);
+        renderer.setRenderTarget(null);
 
-      // Flip Y for top-left image origin expected by ViT
-      const dstOffset = j * singleViewBytes;
-      for (let y = 0; y < TEMPLATE_SIZE; y++) {
-        const srcRow = (TEMPLATE_SIZE - 1 - y) * TEMPLATE_SIZE * 4;
-        const dstRow = dstOffset + y * TEMPLATE_SIZE * 4;
-        batchRgba.set(rgbPixels.subarray(srcRow, srcRow + TEMPLATE_SIZE * 4), dstRow);
+        // Flip Y for top-left image origin expected by ViT
+        const dstOffset = j * singleViewBytes;
+        for (let y = 0; y < TEMPLATE_SIZE; y++) {
+          const srcRow = (TEMPLATE_SIZE - 1 - y) * TEMPLATE_SIZE * 4;
+          const dstRow = dstOffset + y * TEMPLATE_SIZE * 4;
+          batchRgba.set(rgbPixels.subarray(srcRow, srcRow + TEMPLATE_SIZE * 4), dstRow);
+        }
+
+        batchDepths.push(new Uint8Array(depthPixels));
+        batchInvCams.push(new THREE.Matrix4().copy(camera.matrixWorld));
       }
 
-      batchDepths.push(new Uint8Array(depthPixels));
-      batchInvCams.push(new THREE.Matrix4().copy(camera.matrixWorld));
-    }
+      const { tokens: batchTokens } = await worker.call(
+        'extract_template_patches_batch',
+        { batchRgba, batchSize: batchCount },
+        [batchRgba.buffer],
+      );
 
-    const { tokens: batchTokens } = await worker.call(
-      'extract_template_patches_batch',
-      { batchRgba, batchSize: batchCount },
-      [batchRgba.buffer],
-    );
+      for (let j = 0; j < batchCount; j++) {
+        const tokens = batchTokens.subarray(j * singleViewTokens, (j + 1) * singleViewTokens);
+        const dp = batchDepths[j];
+        const invCam = batchInvCams[j];
 
-    for (let j = 0; j < batchCount; j++) {
-      const tokens = batchTokens.subarray(j * singleViewTokens, (j + 1) * singleViewTokens);
-      const dp = batchDepths[j];
-      const invCam = batchInvCams[j];
+        // 3. Back-project valid foreground patches into 3D CAD surface points
+        const validTokens: number[] = [];
+        const validPoints: number[] = [];
+        const pCam = new THREE.Vector3();
 
-      // 3. Back-project valid foreground patches into 3D CAD surface points
-      const validTokens: number[] = [];
-      const validPoints: number[] = [];
-      const pCam = new THREE.Vector3();
+        for (let py = 0; py < PATCH_GRID; py++) {
+          for (let px = 0; px < PATCH_GRID; px++) {
+            const u = px * PATCH_SIZE + PATCH_SIZE * 0.5;
+            const v = py * PATCH_SIZE + PATCH_SIZE * 0.5;
+            const sampleX = Math.floor(u);
+            const sampleY = TEMPLATE_SIZE - 1 - Math.floor(v);
+            const idx = (sampleY * TEMPLATE_SIZE + sampleX) * 4;
 
-      for (let py = 0; py < PATCH_GRID; py++) {
-        for (let px = 0; px < PATCH_GRID; px++) {
-          const u = px * PATCH_SIZE + PATCH_SIZE * 0.5;
-          const v = py * PATCH_SIZE + PATCH_SIZE * 0.5;
-          const sampleX = Math.floor(u);
-          const sampleY = TEMPLATE_SIZE - 1 - Math.floor(v);
-          const idx = (sampleY * TEMPLATE_SIZE + sampleX) * 4;
+            const zCv = decodeLinearDepth(dp[idx], dp[idx + 1], dp[idx + 3], MAX_LINEAR_DEPTH);
+            if (zCv <= 0.001) continue;
 
-          const zCv = decodeLinearDepth(dp[idx], dp[idx + 1], dp[idx + 3], MAX_LINEAR_DEPTH);
-          if (zCv <= 0.001) continue;
+            // OpenCV back-projection -> Three.js camera space (S = diag(1,-1,-1)) -> CAD object space
+            const xCv = ((u - cx) / fx) * zCv;
+            const yCv = ((v - cy) / fy) * zCv;
+            pCam.set(xCv, -yCv, -zCv).applyMatrix4(invCam);
 
-          // OpenCV back-projection -> Three.js camera space (S = diag(1,-1,-1)) -> CAD object space
-          const xCv = ((u - cx) / fx) * zCv;
-          const yCv = ((v - cy) / fy) * zCv;
-          pCam.set(xCv, -yCv, -zCv).applyMatrix4(invCam);
-
-          validPoints.push(pCam.x, pCam.y, pCam.z);
-          const patchIdx = py * PATCH_GRID + px;
-          const base = patchIdx * EMBED_DIM;
-          for (let d = 0; d < EMBED_DIM; d++) {
-            validTokens.push(tokens[base + d]);
+            validPoints.push(pCam.x, pCam.y, pCam.z);
+            const patchIdx = py * PATCH_GRID + px;
+            const base = patchIdx * EMBED_DIM;
+            for (let d = 0; d < EMBED_DIM; d++) {
+              validTokens.push(tokens[base + d]);
+            }
           }
+        }
+
+        const numValid = validPoints.length / 3;
+        if (numValid > 0) {
+          const entry: TemplateViewEntry = {
+            tokens: new Float32Array(validTokens),
+            points3d: new Float32Array(validPoints),
+            numValid,
+          };
+          views.push(entry);
+          await worker.call('add_template_view', {
+            tokens: entry.tokens,
+            points3d: entry.points3d,
+            numValid: entry.numValid,
+          });
         }
       }
 
-      const numValid = validPoints.length / 3;
-      if (numValid > 0) {
-        const entry: TemplateViewEntry = {
-          tokens: new Float32Array(validTokens),
-          points3d: new Float32Array(validPoints),
-          numValid,
-        };
-        views.push(entry);
-        await worker.call('add_template_view', {
-          tokens: entry.tokens,
-          points3d: entry.points3d,
-          numValid: entry.numValid,
-        });
-      }
+      onProgress?.(batchEnd, directions.length);
     }
-
-    onProgress?.(batchEnd, directions.length);
+  } finally {
+    rgbTarget.dispose();
+    depthTarget.dispose();
+    depthMat.dispose();
+    renderer.dispose();
   }
-
-  rgbTarget.dispose();
-  depthTarget.dispose();
-  depthMat.dispose();
-  renderer.dispose();
 
   if (!usingMock) {
     await putCachedTemplateBank(modelHash, unitScale, precision, views);

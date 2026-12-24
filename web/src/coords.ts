@@ -8,6 +8,15 @@ import * as THREE from 'three';
  * Conversion matrix S = diag(1, -1, -1) (its own inverse).
  */
 
+// Pre-allocated scratch math objects to eliminate per-frame GC churn in the render loop.
+const _mCurr = new THREE.Matrix3();
+const _mRefT = new THREE.Matrix3();
+const _mRel = new THREE.Matrix3();
+const _m4Euler = new THREE.Matrix4();
+const _euler = new THREE.Euler(0, 0, 0, 'YXZ');
+
+const RAD_TO_DEG = 180 / Math.PI;
+
 export function cvToGlVec3(x: number, y: number, z: number): THREE.Vector3 {
   return new THREE.Vector3(x, -y, -z);
 }
@@ -17,19 +26,10 @@ export function glToCvVec3(v: THREE.Vector3): [number, number, number] {
 }
 
 /**
- * Convert a row-major 3x3 rotation matrix from OpenCV to OpenGL.
- *
- * - Camera-only flip (`S * R_cv`): converts vectors expressed in the OpenCV
- *   camera frame into the OpenGL camera frame while leaving the object's local
- *   axes in their original right-handed CAD convention.
- * - Full basis conjugation (`S * R_cv * S`): converts both camera and object
- *   frames by S = diag(1, -1, -1).
+ * Convert a row-major 3x3 rotation matrix from OpenCV to OpenGL via basis conjugation
+ * (`S * R_cv * S`, where `S = diag(1, -1, -1)`).
  */
 export function cvToGlRotation3(rCv: readonly number[]): number[] {
-  // S = diag(1, -1, -1)
-  // Row 0: [ r00, -r01, -r02 ]
-  // Row 1: [-r10,  r11,  r12 ]
-  // Row 2: [-r20,  r21,  r22 ]
   return [
     rCv[0], -rCv[1], -rCv[2],
     -rCv[3], rCv[4], rCv[5],
@@ -46,37 +46,44 @@ export interface EulerDegrees {
 /**
  * Extract Pitch (X), Yaw (Y), Roll (Z) in degrees using YXZ Euler order.
  * If `refRGl` is provided, computes relative rotation `R_rel = R_ref^T * R_curr`.
+ * Uses module-level scratch matrices for zero Three.js object allocation per call.
  */
 export function extractEulerDegrees(
   rGl: readonly number[],
   refRGl?: readonly number[] | null,
+  out?: EulerDegrees,
 ): EulerDegrees {
-  const mCurr = new THREE.Matrix3();
-  mCurr.set(
+  _mCurr.set(
     rGl[0], rGl[1], rGl[2],
     rGl[3], rGl[4], rGl[5],
     rGl[6], rGl[7], rGl[8],
   );
 
-  let mFinal = mCurr;
+  let mFinal = _mCurr;
   if (refRGl && refRGl.length === 9) {
-    const mRefT = new THREE.Matrix3();
-    mRefT.set(
+    _mRefT.set(
       refRGl[0], refRGl[3], refRGl[6],
       refRGl[1], refRGl[4], refRGl[7],
       refRGl[2], refRGl[5], refRGl[8],
     );
-    mFinal = mRefT.clone().multiply(mCurr);
+    _mRel.multiplyMatrices(_mRefT, _mCurr);
+    mFinal = _mRel;
   }
 
-  const m4 = new THREE.Matrix4().setFromMatrix3(mFinal);
-  const euler = new THREE.Euler().setFromRotationMatrix(m4, 'YXZ');
-  const radToDeg = 180 / Math.PI;
-  return {
-    pitchDeg: euler.x * radToDeg,
-    yawDeg: euler.y * radToDeg,
-    rollDeg: euler.z * radToDeg,
-  };
+  _m4Euler.setFromMatrix3(mFinal);
+  _euler.setFromRotationMatrix(_m4Euler, 'YXZ');
+
+  const pitchDeg = _euler.x * RAD_TO_DEG;
+  const yawDeg = _euler.y * RAD_TO_DEG;
+  const rollDeg = _euler.z * RAD_TO_DEG;
+
+  if (out) {
+    out.pitchDeg = pitchDeg;
+    out.yawDeg = yawDeg;
+    out.rollDeg = rollDeg;
+    return out;
+  }
+  return { pitchDeg, yawDeg, rollDeg };
 }
 
 /**
@@ -87,17 +94,20 @@ export function cvToGlTranslation3(tCv: readonly number[]): [number, number, num
 }
 
 /**
- * Build a Three.js Matrix4 from row-major 3x3 rotation `rGl` and translation `tGl`.
+ * Write a row-major 3x3 rotation `rGl` and translation `tGl` into a Three.js Matrix4.
+ * Accepts an optional destination `target` to avoid allocations in hot loops.
  */
-export function poseToMatrix4(rGl: readonly number[], tGl: readonly number[]): THREE.Matrix4 {
-  const m = new THREE.Matrix4();
-  m.set(
+export function poseToMatrix4(
+  rGl: readonly number[],
+  tGl: readonly number[],
+  target: THREE.Matrix4 = new THREE.Matrix4(),
+): THREE.Matrix4 {
+  return target.set(
     rGl[0], rGl[1], rGl[2], tGl[0],
     rGl[3], rGl[4], rGl[5], tGl[1],
     rGl[6], rGl[7], rGl[8], tGl[2],
     0, 0, 0, 1,
   );
-  return m;
 }
 
 /**
@@ -113,21 +123,22 @@ export function makePinholeProjectionMatrix(
   height: number,
   near = 0.01,
   far = 100.0,
+  target: THREE.Matrix4 = new THREE.Matrix4(),
 ): THREE.Matrix4 {
-  const m = new THREE.Matrix4();
-  const a = (2 * fx) / width;
-  const b = (2 * fy) / height;
-  const c = 1 - (2 * cx) / width;
-  const d = (2 * cy) / height - 1;
+  const safeW = Math.max(1, width);
+  const safeH = Math.max(1, height);
+  const a = (2 * fx) / safeW;
+  const b = (2 * fy) / safeH;
+  const c = 1 - (2 * cx) / safeW;
+  const d = (2 * cy) / safeH - 1;
   const e = -(far + near) / (far - near);
   const f = (-2 * far * near) / (far - near);
 
   // Column-major set() takes row-major arguments in Three.js
-  m.set(
+  return target.set(
     a, 0, c, 0,
     0, b, d, 0,
     0, 0, e, f,
     0, 0, -1, 0,
   );
-  return m;
 }

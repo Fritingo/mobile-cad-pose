@@ -1,7 +1,6 @@
 /// <reference lib="webworker" />
 
-import initWasm, { WebPoseEngine } from './wasm/web_engine';
-import wasmUrl from './wasm/web_engine_bg.wasm?url';
+import { computeSimulatedPose } from './layoutMode';
 import type {
   EnginePrecision,
   RelocalizeResult,
@@ -15,12 +14,56 @@ interface WasmMemory {
   buffer: ArrayBuffer;
 }
 
-let engine: WebPoseEngine | null = null;
+interface WasmPoseEngineInstance {
+  alloc_frame_buffer(width: number, height: number): number;
+  rgba_buffer_ptr(): number;
+  load_weights(bytes: Uint8Array, preferF16: boolean): string;
+  backend_info?: () => string;
+  extract_template_patches(rgba: Uint8Array): Promise<Float32Array>;
+  extract_template_patches_batch?: (rgba: Uint8Array, n: number) => Promise<Float32Array>;
+  clear_templates(): void;
+  add_template_view(tokens: Float32Array, points3d: Float32Array, numValid: number): void;
+  relocalize_from_buffer(
+    roiX: number,
+    roiY: number,
+    roiSize: number,
+    fx: number,
+    fy: number,
+    cx: number,
+    cy: number,
+  ): Promise<RelocalizeResult>;
+  track_frame_from_buffer(
+    dtSec: number,
+    fx: number,
+    fy: number,
+    cx: number,
+    cy: number,
+  ): TrackResult;
+}
+
+interface WasmModuleExports {
+  default: (opts: { module_or_path: string }) => Promise<{ memory: WasmMemory }>;
+  WebPoseEngine: {
+    init: () => Promise<WasmPoseEngineInstance>;
+  };
+}
+
+// Optional dynamic glob imports so static web builds (such as GitHub Pages)
+// compile and run smoothly when Rust wasm-pack outputs are absent, while
+// loading the native Burn WASM engine automatically whenever built.
+const wasmJsModules = import.meta.glob<WasmModuleExports>('./wasm/web_engine.js');
+const wasmBinModules = import.meta.glob<string>('./wasm/web_engine_bg.wasm', {
+  query: '?url',
+  import: 'default',
+});
+
+let engine: WasmPoseEngineInstance | null = null;
 let wasmMemory: WasmMemory | null = null;
 let usingMock = false;
 let allocatedW = 0;
 let allocatedH = 0;
 let mockTemplateCount = 0;
+let simClockSec = 0;
 
 function ensureFrameBuffer(rgba: Uint8Array, width: number, height: number): void {
   if (!engine || !wasmMemory) return;
@@ -73,30 +116,36 @@ async function handleInit(
   initError?: string;
 }> {
   try {
-    const initOutput = await initWasm({ module_or_path: wasmUrl });
-    wasmMemory = initOutput.memory as WasmMemory;
-    engine = await WebPoseEngine.init();
+    const jsLoader = wasmJsModules['./wasm/web_engine.js'];
+    const binLoader = wasmBinModules['./wasm/web_engine_bg.wasm'];
+    if (!jsLoader || !binLoader) {
+      throw new Error('WASM engine bundle not included in static build');
+    }
+
+    const [wasmMod, wasmUrl] = await Promise.all([jsLoader(), binLoader()]);
+    const initOutput = await wasmMod.default({ module_or_path: wasmUrl });
+    wasmMemory = initOutput.memory;
+    engine = await wasmMod.WebPoseEngine.init();
     usingMock = false;
 
-    const url = preferF16 ? modelUrl : '/models/lingbot_vits_f32.safetensors';
-    const resp = await fetch(url);
+    const resolvedUrl = new URL(modelUrl, self.location.href).toString();
+    const resp = await fetch(resolvedUrl);
     if (!resp.ok) {
-      throw new Error(`Failed to fetch weights from ${url}: ${resp.status}`);
+      throw new Error(`Model weights unavailable (${resp.status})`);
     }
     let buf: ArrayBuffer | null = await resp.arrayBuffer();
     const bytes = new Uint8Array(buf);
     const rawPrecision = engine.load_weights(bytes, preferF16);
     const precision = normalizePrecision(rawPrecision);
-    // Immediately drop the ArrayBuffer reference to minimize iOS Safari peak RAM.
+    // Immediately drop the ArrayBuffer reference to minimize mobile peak RAM.
     buf = null;
 
-    const maybeInfo = (engine as unknown as { backend_info?: () => string }).backend_info;
-    const backendInfo = typeof maybeInfo === 'function' ? maybeInfo.call(engine) : undefined;
+    const backendInfo =
+      typeof engine.backend_info === 'function' ? engine.backend_info() : undefined;
 
     return { precision, usingMock: false, backendInfo };
   } catch (err) {
     const initError = err instanceof Error ? err.message : String(err);
-    console.warn('[worker] WASM web_engine unavailable, using mock fallback:', err);
     engine = null;
     wasmMemory = null;
     usingMock = true;
@@ -109,7 +158,7 @@ async function dispatch<M extends WorkerMethod>(req: WorkerRequest<M>): Promise<
     case 'init': {
       const p = req.payload as WorkerRequest<'init'>['payload'];
       return (await handleInit(
-        p.modelUrl ?? '/models/lingbot_vits_f16.safetensors',
+        p.modelUrl ?? './models/lingbot_vits_f16.safetensors',
         p.preferF16 ?? true,
       )) as WorkerResponse<M>['result'];
     }
@@ -129,11 +178,8 @@ async function dispatch<M extends WorkerMethod>(req: WorkerRequest<M>): Promise<
       const singleViewBytes = 224 * 224 * 4;
       const singleViewTokens = 196 * 384;
       if (engine && !usingMock) {
-        const maybeBatch = (engine as unknown as {
-          extract_template_patches_batch?: (rgba: Uint8Array, n: number) => Promise<Float32Array>;
-        }).extract_template_patches_batch;
-        if (typeof maybeBatch === 'function') {
-          const tokens = await maybeBatch.call(engine, bytes, batchSize);
+        if (typeof engine.extract_template_patches_batch === 'function') {
+          const tokens = await engine.extract_template_patches_batch(bytes, batchSize);
           return { tokens } as WorkerResponse<M>['result'];
         }
         const out = new Float32Array(batchSize * singleViewTokens);
@@ -181,16 +227,19 @@ async function dispatch<M extends WorkerMethod>(req: WorkerRequest<M>): Promise<
         );
         return res as WorkerResponse<M>['result'];
       }
+      const t0 = performance.now();
+      const sim = computeSimulatedPose(simClockSec, p.width, p.height, p.fx, p.fy, p.cx, p.cy);
       const res: RelocalizeResult = {
         state: mockTemplateCount > 0 ? 'TRACKING' : 'INIT',
-        r_gl: [1, 0, 0, 0, 1, 0, 0, 0, 1],
-        t_gl: [0, 0, -0.5],
-        r_cv: [1, 0, 0, 0, 1, 0, 0, 0, 1],
-        t_cv: [0, 0, 0.5],
-        inliers: mockTemplateCount > 0 ? 18 : 0,
-        total_matches: mockTemplateCount > 0 ? 24 : 0,
-        vit_ms: 0,
-        pnp_ms: 0,
+        r_gl: sim.rGl,
+        t_gl: sim.tGl,
+        r_cv: sim.rCv,
+        t_cv: sim.tCv,
+        inliers: mockTemplateCount > 0 ? sim.inliers : 0,
+        total_matches: mockTemplateCount > 0 ? 18 : 0,
+        vit_ms: Math.max(0.4, performance.now() - t0),
+        pnp_ms: 0.3,
+        points_2d: mockTemplateCount > 0 ? sim.points2d : [],
       };
       return res as WorkerResponse<M>['result'];
     }
@@ -201,14 +250,18 @@ async function dispatch<M extends WorkerMethod>(req: WorkerRequest<M>): Promise<
         const res = engine.track_frame_from_buffer(p.dtSec, p.fx, p.fy, p.cx, p.cy);
         return res as WorkerResponse<M>['result'];
       }
+      const t0 = performance.now();
+      simClockSec += Math.min(Math.max(p.dtSec, 0.005), 0.1);
+      const sim = computeSimulatedPose(simClockSec, p.width, p.height, p.fx, p.fy, p.cx, p.cy);
       const res: TrackResult = {
         state: mockTemplateCount > 0 ? 'TRACKING' : 'INIT',
         needs_reloc: false,
-        r_gl: [1, 0, 0, 0, 1, 0, 0, 0, 1],
-        t_gl: [0, 0, -0.5],
-        inliers: mockTemplateCount > 0 ? 22 : 0,
-        inlier_ratio: mockTemplateCount > 0 ? 0.85 : 0,
-        track_ms: 0,
+        r_gl: sim.rGl,
+        t_gl: sim.tGl,
+        inliers: mockTemplateCount > 0 ? sim.inliers : 0,
+        inlier_ratio: mockTemplateCount > 0 ? sim.inlierRatio : 0,
+        track_ms: Math.max(0.2, performance.now() - t0),
+        points_2d: mockTemplateCount > 0 ? sim.points2d : [],
       };
       return res as WorkerResponse<M>['result'];
     }

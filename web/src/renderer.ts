@@ -2,6 +2,31 @@ import * as THREE from 'three';
 import { makePinholeProjectionMatrix, poseToMatrix4 } from './coords';
 import type { CameraIntrinsics } from './types';
 
+export interface OverlayVisibility {
+  hologram: boolean;
+  edges: boolean;
+  brackets: boolean;
+  axes: boolean;
+}
+
+const _projScratch = new THREE.Matrix4();
+const _worldPosScratch = new THREE.Vector3();
+
+function detectSoftwareWebGL(): boolean {
+  try {
+    const probeCanvas = document.createElement('canvas');
+    const gl = probeCanvas.getContext('webgl2') || probeCanvas.getContext('webgl');
+    if (!gl) return true;
+    const ext = gl.getExtension('WEBGL_debug_renderer_info');
+    const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
+    const gpu = String(gl.getParameter(param) || '');
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
+    return /SwiftShader|llvmpipe|softpipe|Software|Basic Render|Mesa/i.test(gpu);
+  } catch {
+    return true;
+  }
+}
+
 function createHologramMaterial(): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
     uniforms: {
@@ -87,34 +112,70 @@ function createObbCornerBrackets(bbox: THREE.Box3, color = 0x10ff98): THREE.Line
 }
 
 export class ArOverlayRenderer {
+  private canvas: HTMLCanvasElement;
   private renderer: THREE.WebGLRenderer;
   private scene: THREE.Scene;
   private camera: THREE.PerspectiveCamera;
   private cadGroup: THREE.Group;
   private holoMat: THREE.ShaderMaterial;
+  private edgeMat: THREE.LineBasicMaterial;
   private axesHelper: THREE.AxesHelper;
+  private holoMeshRoot: THREE.Object3D | null = null;
+  private edgeGroup: THREE.Group | null = null;
+  private obbBrackets: THREE.LineSegments | null = null;
   private shockwaveRing: THREE.Mesh | null = null;
   private shockwaveRadius = 0.1;
   private lockTimestampMs = -10000;
   private startTimeMs = performance.now();
+  private contextLost = false;
+  private disposed = false;
+  private lastIntrinsicsKey = '';
+  private overlayVis: OverlayVisibility = {
+    hologram: true,
+    edges: true,
+    brackets: true,
+    axes: true,
+  };
+  private disposableGeometries: THREE.BufferGeometry[] = [];
+  private disposableMaterials: THREE.Material[] = [];
+
+  public readonly isSoftwareGl: boolean;
+
+  private readonly onContextLost = (event: Event) => {
+    event.preventDefault();
+    this.contextLost = true;
+  };
+
+  private readonly onContextRestored = () => {
+    this.contextLost = false;
+  };
 
   constructor(canvas: HTMLCanvasElement) {
+    this.canvas = canvas;
+    this.isSoftwareGl = detectSoftwareWebGL();
     this.renderer = new THREE.WebGLRenderer({
       canvas,
       alpha: true,
-      antialias: true,
+      antialias: !this.isSoftwareGl,
+      powerPreference: 'high-performance',
     });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.renderer.setPixelRatio(
+      this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2),
+    );
     this.renderer.setClearColor(0x000000, 0);
+
+    canvas.addEventListener('webglcontextlost', this.onContextLost, false);
+    canvas.addEventListener('webglcontextrestored', this.onContextRestored, false);
 
     this.scene = new THREE.Scene();
     this.camera = new THREE.PerspectiveCamera(50, 1, 0.01, 100);
     this.camera.matrixAutoUpdate = true;
 
-    const ambient = new THREE.AmbientLight(0xffffff, 0.9);
-    const dir = new THREE.DirectionalLight(0xffffff, 1.1);
+    const hemi = new THREE.HemisphereLight(0xdbeafe, 0x0f172a, 0.85);
+    const dir = new THREE.DirectionalLight(0xfffbeb, 1.1);
     dir.position.set(1, 2, 2);
-    this.scene.add(ambient, dir);
+    this.scene.add(hemi, dir);
 
     this.cadGroup = new THREE.Group();
     this.cadGroup.matrixAutoUpdate = false;
@@ -122,33 +183,59 @@ export class ArOverlayRenderer {
     this.scene.add(this.cadGroup);
 
     this.holoMat = createHologramMaterial();
+    this.edgeMat = new THREE.LineBasicMaterial({
+      color: 0x22f3ff,
+      transparent: true,
+      opacity: 0.92,
+      depthTest: false,
+    });
 
     this.axesHelper = new THREE.AxesHelper(0.1);
     this.cadGroup.add(this.axesHelper);
   }
 
   resize(width: number, height: number): void {
+    if (width <= 0 || height <= 0) return;
     this.renderer.setSize(width, height, false);
   }
 
   setIntrinsics(intrinsics: CameraIntrinsics): void {
-    const proj = makePinholeProjectionMatrix(
+    const key = `${intrinsics.fx.toFixed(2)}|${intrinsics.fy.toFixed(2)}|${intrinsics.cx.toFixed(2)}|${intrinsics.cy.toFixed(2)}|${intrinsics.width}|${intrinsics.height}`;
+    if (key === this.lastIntrinsicsKey) return;
+    this.lastIntrinsicsKey = key;
+
+    makePinholeProjectionMatrix(
       intrinsics.fx,
       intrinsics.fy,
       intrinsics.cx,
       intrinsics.cy,
       intrinsics.width,
       intrinsics.height,
+      0.01,
+      100.0,
+      _projScratch,
     );
-    this.camera.projectionMatrix.copy(proj);
-    this.camera.projectionMatrixInverse.copy(proj).invert();
+    this.camera.projectionMatrix.copy(_projScratch);
+    this.camera.projectionMatrixInverse.copy(_projScratch).invert();
+  }
+
+  setOverlayVisibility(partial: Partial<OverlayVisibility>): void {
+    this.overlayVis = { ...this.overlayVis, ...partial };
+    if (this.holoMeshRoot) this.holoMeshRoot.visible = this.overlayVis.hologram;
+    if (this.edgeGroup) this.edgeGroup.visible = this.overlayVis.edges;
+    if (this.obbBrackets) this.obbBrackets.visible = this.overlayVis.brackets;
+    this.axesHelper.visible = this.overlayVis.axes;
+  }
+
+  getOverlayVisibility(): OverlayVisibility {
+    return { ...this.overlayVis };
   }
 
   triggerLockOn(nowMs = performance.now()): void {
     this.lockTimestampMs = nowMs;
   }
 
-  setCadObject(object: THREE.Object3D): void {
+  private clearPreviousCadResources(): void {
     const toRemove: THREE.Object3D[] = [];
     for (const child of this.cadGroup.children) {
       if (child !== this.axesHelper) toRemove.push(child);
@@ -156,22 +243,33 @@ export class ArOverlayRenderer {
     for (const child of toRemove) {
       this.cadGroup.remove(child);
     }
+    for (const geom of this.disposableGeometries) {
+      geom.dispose();
+    }
+    this.disposableGeometries = [];
+    for (const mat of this.disposableMaterials) {
+      mat.dispose();
+    }
+    this.disposableMaterials = [];
+    this.holoMeshRoot = null;
+    this.edgeGroup = null;
+    this.obbBrackets = null;
+    this.shockwaveRing = null;
+  }
+
+  setCadObject(object: THREE.Object3D): void {
+    this.clearPreviousCadResources();
 
     const clone = object.clone(true);
     const edgeGroup = new THREE.Group();
-    const edgeMat = new THREE.LineBasicMaterial({
-      color: 0x22f3ff,
-      transparent: true,
-      opacity: 0.92,
-      depthTest: false,
-    });
     clone.traverse((node) => {
       if ((node as THREE.Mesh).isMesh) {
         const mesh = node as THREE.Mesh;
         mesh.material = this.holoMat;
         if (mesh.geometry) {
           const edges = new THREE.EdgesGeometry(mesh.geometry, 28);
-          const lines = new THREE.LineSegments(edges, edgeMat);
+          this.disposableGeometries.push(edges);
+          const lines = new THREE.LineSegments(edges, this.edgeMat);
           lines.matrixAutoUpdate = false;
           mesh.updateWorldMatrix(true, false);
           lines.matrix.copy(mesh.matrixWorld);
@@ -180,6 +278,10 @@ export class ArOverlayRenderer {
         }
       }
     });
+    clone.visible = this.overlayVis.hologram;
+    edgeGroup.visible = this.overlayVis.edges;
+    this.holoMeshRoot = clone;
+    this.edgeGroup = edgeGroup;
     this.cadGroup.add(clone);
     this.cadGroup.add(edgeGroup);
 
@@ -189,6 +291,10 @@ export class ArOverlayRenderer {
     const maxDim = Math.max(size.x, size.y, size.z, 0.05);
 
     const brackets = createObbCornerBrackets(bbox, 0x10ff98);
+    brackets.visible = this.overlayVis.brackets;
+    this.disposableGeometries.push(brackets.geometry);
+    this.disposableMaterials.push(brackets.material as THREE.Material);
+    this.obbBrackets = brackets;
     this.cadGroup.add(brackets);
 
     // Expanding shockwave pulse ring on lock acquisition
@@ -202,36 +308,39 @@ export class ArOverlayRenderer {
       depthTest: false,
       depthWrite: false,
     });
+    this.disposableGeometries.push(ringGeom);
+    this.disposableMaterials.push(ringMat);
     this.shockwaveRing = new THREE.Mesh(ringGeom, ringMat);
     this.shockwaveRing.renderOrder = 14;
     this.cadGroup.add(this.shockwaveRing);
 
     this.axesHelper.scale.setScalar(maxDim * 7.5);
     this.axesHelper.renderOrder = 10;
+    this.axesHelper.visible = this.overlayVis.axes;
   }
 
   updatePose(rGl: readonly number[], tGl: readonly number[], visible: boolean): void {
     this.cadGroup.visible = visible;
     if (visible) {
-      this.cadGroup.matrix.copy(poseToMatrix4(rGl, tGl));
+      poseToMatrix4(rGl, tGl, this.cadGroup.matrix);
       this.cadGroup.matrixWorldNeedsUpdate = true;
     }
   }
 
   getProjectedCenter(width: number, height: number): { x: number; y: number; visible: boolean } {
     if (!this.cadGroup.visible) return { x: 0, y: 0, visible: false };
-    const worldPos = new THREE.Vector3();
-    worldPos.setFromMatrixPosition(this.cadGroup.matrix);
-    const ndc = worldPos.project(this.camera);
-    if (ndc.z < -1 || ndc.z > 1) return { x: 0, y: 0, visible: false };
+    _worldPosScratch.setFromMatrixPosition(this.cadGroup.matrix);
+    _worldPosScratch.project(this.camera);
+    if (_worldPosScratch.z < -1 || _worldPosScratch.z > 1) return { x: 0, y: 0, visible: false };
     return {
-      x: (ndc.x * 0.5 + 0.5) * width,
-      y: (-ndc.y * 0.5 + 0.5) * height,
+      x: (_worldPosScratch.x * 0.5 + 0.5) * width,
+      y: (-_worldPosScratch.y * 0.5 + 0.5) * height,
       visible: true,
     };
   }
 
   render(nowMs = performance.now()): void {
+    if (this.disposed || this.contextLost) return;
     const elapsedSec = (nowMs - this.startTimeMs) / 1000;
     const sinceLockMs = nowMs - this.lockTimestampMs;
     const flash = sinceLockMs >= 0 && sinceLockMs < 450 ? 1.0 - sinceLockMs / 450 : 0.0;
@@ -256,8 +365,43 @@ export class ArOverlayRenderer {
     this.renderer.render(this.scene, this.camera);
   }
 
+  /**
+   * Software-WebGL frame pacing using a WebGL2 fence sync so CPU rendering
+   * finishes and yields to browser paint/events before scheduling the next frame.
+   */
+  scheduleAfterDraw(cb: () => void): number {
+    const gl = this.renderer.getContext();
+    if (typeof WebGL2RenderingContext !== 'undefined' && gl instanceof WebGL2RenderingContext && !this.contextLost) {
+      const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+      if (sync) {
+        gl.flush();
+        const poll = () => {
+          if (this.disposed) {
+            gl.deleteSync(sync);
+            return;
+          }
+          const status = gl.getSyncParameter(sync, gl.SYNC_STATUS);
+          if (status === gl.UNSIGNALED) {
+            window.setTimeout(poll, 5);
+          } else {
+            gl.deleteSync(sync);
+            window.setTimeout(cb, 80);
+          }
+        };
+        return window.setTimeout(poll, 5);
+      }
+    }
+    return window.setTimeout(cb, 80);
+  }
+
   dispose(): void {
+    this.disposed = true;
+    this.canvas.removeEventListener('webglcontextlost', this.onContextLost);
+    this.canvas.removeEventListener('webglcontextrestored', this.onContextRestored);
+    this.clearPreviousCadResources();
     this.holoMat.dispose();
+    this.edgeMat.dispose();
+    this.axesHelper.dispose();
     this.renderer.dispose();
   }
 }

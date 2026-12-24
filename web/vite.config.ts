@@ -1,23 +1,16 @@
 import { defineConfig } from 'vite';
-import basicSsl from '@vitejs/plugin-basic-ssl';
 
 export default defineConfig({
-  plugins: [basicSsl()],
+  base: './',
   server: {
-    host: true,
-    port: 5173,
-    headers: {
-      'Cross-Origin-Opener-Policy': 'same-origin',
-      'Cross-Origin-Embedder-Policy': 'require-corp',
-    },
+    host: '0.0.0.0',
+    port: 3000,
+    allowedHosts: true,
   },
   preview: {
-    host: true,
-    port: 4173,
-    headers: {
-      'Cross-Origin-Opener-Policy': 'same-origin',
-      'Cross-Origin-Embedder-Policy': 'require-corp',
-    },
+    host: '0.0.0.0',
+    port: 3000,
+    allowedHosts: true,
   },
   optimizeDeps: {
     exclude: ['web-engine', './src/wasm/web_engine.js'],
@@ -27,5 +20,6 @@ export default defineConfig({
   },
   build: {
     target: 'es2022',
+    outDir: 'dist',
   },
 });

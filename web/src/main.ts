@@ -1,16 +1,22 @@
+import './styles.css';
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { extractEulerDegrees } from './coords';
+import type { EulerDegrees } from './coords';
 import { PoseHud } from './hud';
 import type { InputSource, UnitScaleChoice } from './hud';
 import { sha256Hex } from './indexedDbCache';
-import { DEMO_VIDEO_URL, TARGET_MODEL_PRESETS } from './presets';
+import { parseLayoutPreference, resolveLayoutMode } from './layoutMode';
+import type { LayoutPreference } from './layoutMode';
+import { DEFAULT_WEIGHTS_F16_URL, DEMO_VIDEO_URL, TARGET_MODEL_PRESETS } from './presets';
 import { ArOverlayRenderer } from './renderer';
 import { buildTemplateBank, serializeTemplateBankBinary } from './templateBank';
 import { runAutotest } from './testHarness';
 import { UNIT_SCALE_FACTORS } from './types';
 import type { CameraIntrinsics, TrackingState, UnitScale } from './types';
 import { PoseWorkerClient } from './workerClient';
+
+const LAYOUT_STORAGE_KEY = 'mobile-cad-pose:layout-pref';
 
 const stage = document.getElementById('stage') as HTMLElement;
 const video = document.getElementById('camera-video') as HTMLVideoElement;
@@ -21,6 +27,7 @@ const hudRoot = document.getElementById('hud-root') as HTMLElement;
 
 const worker = new PoseWorkerClient();
 const arRenderer = new ArOverlayRenderer(arCanvas);
+const fxDpr = arRenderer.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2);
 
 let currentUnitChoice: UnitScaleChoice = 'auto';
 let currentTargetLongestDimM: number | null = 0.16;
@@ -46,13 +53,50 @@ let lastPoseT: number[] = [0, 0, -0.5];
 let refPoseR: number[] | null = null;
 let poseVisible = false;
 let needsReloc = true;
+let showFeaturePoints = true;
 let activeStream: MediaStream | null = null;
 let uploadedVideoUrl: string | null = null;
 let currentSource: InputSource = 'demo';
 let syncPausedForReloc = false;
+let stageCssW = 640;
+let stageCssH = 480;
+let fxCleared = false;
+
+const eulerScratch: EulerDegrees = { pitchDeg: 0, yawDeg: 0, rollDeg: 0 };
 
 const captureCanvas = document.createElement('canvas');
 const captureCtx = captureCanvas.getContext('2d', { willReadFrequently: true });
+
+function loadInitialLayoutPreference(): LayoutPreference {
+  const params = new URLSearchParams(window.location.search);
+  const fromQuery = parseLayoutPreference(params.get('mode'));
+  if (fromQuery) return fromQuery;
+  try {
+    const saved = parseLayoutPreference(window.localStorage.getItem(LAYOUT_STORAGE_KEY));
+    if (saved) return saved;
+  } catch {
+    // localStorage may be unavailable in restricted contexts
+  }
+  return 'auto';
+}
+
+let layoutPreference: LayoutPreference = loadInitialLayoutPreference();
+
+function applyLayoutMode(): void {
+  const effective = resolveLayoutMode(layoutPreference, window.innerWidth, window.innerHeight);
+  hud.setLayoutState(layoutPreference, effective);
+}
+
+function setLayoutPreference(pref: LayoutPreference): void {
+  layoutPreference = pref;
+  try {
+    window.localStorage.setItem(LAYOUT_STORAGE_KEY, pref);
+  } catch {
+    // ignore storage quota/privacy errors
+  }
+  applyLayoutMode();
+  handleResize();
+}
 
 function computeIntrinsics(width: number, height: number): CameraIntrinsics {
   const defaultF = 0.8 * Math.max(width, height);
@@ -169,6 +213,7 @@ async function loadPresetModel(presetId: string): Promise<void> {
     currentPresetId = preset.id;
     currentPresetLabel = preset.label;
     currentPrebuiltTemplateUrl = preset.prebuiltTemplateUrl;
+    hud.setActiveModelLabel(preset.label);
     hud.setStatus(`Loading ${preset.label}...`);
     const resp = await fetch(preset.url);
     if (!resp.ok) {
@@ -207,7 +252,6 @@ window.__EXPORT_PRESET_TEMPLATES__ = async (): Promise<Record<string, string>> =
       preset.unitScale,
       preset.targetLongestDimM,
     );
-    // Force live build (skip IndexedDB and prebuilt URL)
     const { views } = await buildTemplateBank(
       group,
       `${modelHash}_export`,
@@ -306,6 +350,7 @@ const hud = new PoseHud(hudRoot, {
       currentPresetId = null;
       currentPresetLabel = file.name.replace(/\.glb$/i, '');
       currentPrebuiltTemplateUrl = undefined;
+      hud.setActiveModelLabel(currentPresetLabel);
       hud.setStatus('Loading GLB...');
       const buffer = await file.arrayBuffer();
       await loadGlbFromBuffer(buffer, null);
@@ -320,6 +365,7 @@ const hud = new PoseHud(hudRoot, {
   },
   onIntrinsicsOverride: (override) => {
     intrinsicsOverride = override;
+    handleResize();
   },
   onZeroPose: () => {
     refPoseR = [...lastPoseR];
@@ -346,9 +392,25 @@ const hud = new PoseHud(hudRoot, {
   onForceRelocalize: () => {
     needsReloc = true;
   },
+  onLayoutPreferenceChange: (pref) => {
+    setLayoutPreference(pref);
+  },
+  onOverlayToggleChange: (next) => {
+    if (typeof next.points === 'boolean') {
+      showFeaturePoints = next.points;
+    }
+    arRenderer.setOverlayVisibility({
+      ...(typeof next.hologram === 'boolean' ? { hologram: next.hologram } : {}),
+      ...(typeof next.edges === 'boolean' ? { edges: next.edges } : {}),
+      ...(typeof next.brackets === 'boolean' ? { brackets: next.brackets } : {}),
+      ...(typeof next.axes === 'boolean' ? { axes: next.axes } : {}),
+    });
+  },
 });
 
 function handleResize(): void {
+  applyLayoutMode();
+
   const winW = window.innerWidth;
   const winH = window.innerHeight;
   const vw = video.videoWidth || 640;
@@ -361,74 +423,110 @@ function handleResize(): void {
     stageH = winH;
     stageW = winH * aspect;
   }
-  stage.style.width = `${Math.round(stageW)}px`;
-  stage.style.height = `${Math.round(stageH)}px`;
+  stageCssW = Math.max(1, Math.round(stageW));
+  stageCssH = Math.max(1, Math.round(stageH));
+  stage.style.width = `${stageCssW}px`;
+  stage.style.height = `${stageCssH}px`;
 
-  arRenderer.resize(Math.round(stageW), Math.round(stageH));
-  fxCanvas.width = Math.round(stageW);
-  fxCanvas.height = Math.round(stageH);
-  hud.setRoiSize(Math.min(stageW, stageH) * 0.88);
+  arRenderer.resize(stageCssW, stageCssH);
+  fxCanvas.width = Math.round(stageCssW * fxDpr);
+  fxCanvas.height = Math.round(stageCssH * fxDpr);
+  if (fxCtx) {
+    fxCtx.setTransform(fxDpr, 0, 0, fxDpr, 0, 0);
+  }
+  fxCleared = false;
+
+  hud.setRoiSize(Math.min(stageCssW, stageCssH) * 0.84);
   const intr = computeIntrinsics(vw, vh);
   arRenderer.setIntrinsics(intr);
   hud.setDefaultIntrinsics(intr);
 }
 
-function drawFxOverlay(
-  pitchDeg: number,
-  yawDeg: number,
-  rollDeg: number,
-): void {
+function drawFxOverlay(pitchDeg: number, yawDeg: number, rollDeg: number): void {
   if (!fxCtx) return;
-  const w = fxCanvas.width;
-  const h = fxCanvas.height;
+  const w = stageCssW;
+  const h = stageCssH;
+
+  if (currentState !== 'TRACKING' || !poseVisible) {
+    if (!fxCleared) {
+      fxCtx.clearRect(0, 0, w, h);
+      fxCleared = true;
+    }
+    return;
+  }
+
+  fxCleared = false;
   fxCtx.clearRect(0, 0, w, h);
 
-  if (currentState !== 'TRACKING' || !poseVisible) return;
-
-  // Draw glowing emerald 2D feature dots from points_2d
-  if (lastPoints2d.length >= 2) {
+  // Draw crisp 2D feature points without expensive per-arc shadowBlur
+  if (showFeaturePoints && lastPoints2d.length >= 2) {
     const sx = w / Math.max(1, lastCaptureW);
     const sy = h / Math.max(1, lastCaptureH);
-    fxCtx.save();
-    fxCtx.fillStyle = '#10ff98';
-    fxCtx.shadowColor = '#10ff98';
-    fxCtx.shadowBlur = 8;
+
+    // Outer translucent halo pass
+    fxCtx.fillStyle = 'rgba(16, 255, 152, 0.28)';
+    fxCtx.beginPath();
     for (let i = 0; i + 1 < lastPoints2d.length; i += 2) {
       const px = lastPoints2d[i] * sx;
       const py = lastPoints2d[i + 1] * sy;
-      fxCtx.beginPath();
-      fxCtx.arc(px, py, 2.8, 0, Math.PI * 2);
-      fxCtx.fill();
+      fxCtx.moveTo(px + 5.5, py);
+      fxCtx.arc(px, py, 5.5, 0, Math.PI * 2);
     }
-    fxCtx.restore();
+    fxCtx.fill();
+
+    // Inner sharp core pass
+    fxCtx.fillStyle = '#10ff98';
+    fxCtx.beginPath();
+    for (let i = 0; i + 1 < lastPoints2d.length; i += 2) {
+      const px = lastPoints2d[i] * sx;
+      const py = lastPoints2d[i + 1] * sy;
+      fxCtx.moveTo(px + 2.4, py);
+      fxCtx.arc(px, py, 2.4, 0, Math.PI * 2);
+    }
+    fxCtx.fill();
   }
 
-  // Draw floating LOCKED tag near projected CAD center
+  // Draw floating LOCKED label near projected CAD center
   const center = arRenderer.getProjectedCenter(w, h);
   if (center.visible) {
     const name = currentPresetId ? currentPresetLabel.split(' ')[0] : currentPresetLabel;
-    const text = `LOCKED • ${name} • P:${pitchDeg.toFixed(0)}° Y:${yawDeg.toFixed(0)}° R:${rollDeg.toFixed(0)}°`;
-    fxCtx.save();
-    fxCtx.font = '600 11px ui-monospace, SFMono-Regular, monospace';
+    const text = `LOCKED · ${name} · P:${pitchDeg.toFixed(0)}° Y:${yawDeg.toFixed(0)}° R:${rollDeg.toFixed(0)}°`;
+    fxCtx.font = '600 11px "JetBrains Mono", ui-monospace, SFMono-Regular, monospace';
     const tw = fxCtx.measureText(text).width;
     const padX = 8;
     const boxW = tw + padX * 2;
     const boxH = 22;
     const bx = Math.max(8, Math.min(w - boxW - 8, center.x - boxW / 2));
-    const by = Math.max(8, Math.min(h - boxH - 8, center.y - 36));
-    fxCtx.fillStyle = 'rgba(5, 22, 18, 0.82)';
+    const by = Math.max(8, Math.min(h - boxH - 8, center.y - Math.min(48, h * 0.22)));
+
+    fxCtx.fillStyle = 'rgba(5, 20, 18, 0.86)';
     fxCtx.strokeStyle = 'rgba(16, 255, 152, 0.85)';
     fxCtx.lineWidth = 1.25;
     fxCtx.beginPath();
     fxCtx.roundRect(bx, by, boxW, boxH, 6);
     fxCtx.fill();
     fxCtx.stroke();
+
     fxCtx.fillStyle = '#10ff98';
     fxCtx.textBaseline = 'middle';
     fxCtx.fillText(text, bx + padX, by + boxH / 2 + 0.5);
-    fxCtx.restore();
   }
 }
+
+window.addEventListener('keydown', (event) => {
+  const tag = (event.target as HTMLElement | null)?.tagName;
+  if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+  if (event.key === 'h' || event.key === 'H') {
+    hud.toggleHudCollapsed();
+  } else if (event.key === ' ' && currentSource !== 'camera') {
+    event.preventDefault();
+    if (video.paused) {
+      video.play().catch(() => {});
+    } else {
+      video.pause();
+    }
+  }
+});
 
 async function bootstrap(): Promise<void> {
   video.addEventListener('loadedmetadata', handleResize);
@@ -437,7 +535,7 @@ async function bootstrap(): Promise<void> {
 
   hud.setStatus('Initializing engine...');
   const initRes = await worker.call('init', {
-    modelUrl: '/models/lingbot_vits_f16.safetensors',
+    modelUrl: DEFAULT_WEIGHTS_F16_URL,
     preferF16: true,
   });
   enginePrecision = initRes.precision;
@@ -447,7 +545,7 @@ async function bootstrap(): Promise<void> {
   } else if (enginePrecision === 'wasm-simd-f32') {
     hud.showCpuBackendNotice(initRes.backendInfo);
   }
-  hud.setStatus(usingMock ? 'Mock engine ready' : `Engine ready (${enginePrecision})`);
+  hud.setStatus(usingMock ? 'Preview simulation ready' : `Engine ready (${enginePrecision})`);
 
   const params = new URLSearchParams(window.location.search);
   if (params.get('autotest') === '1') {
@@ -466,9 +564,15 @@ async function bootstrap(): Promise<void> {
   let busyReloc = false;
   let busyTrack = false;
 
-  const loop = (now: number) => {
-    requestAnimationFrame(loop);
+  const scheduleNextFrame = () => {
+    if (arRenderer.isSoftwareGl) {
+      arRenderer.scheduleAfterDraw(() => loop(performance.now()));
+    } else {
+      requestAnimationFrame(loop);
+    }
+  };
 
+  const loop = (now: number) => {
     const dtSec = Math.max(0.001, (now - lastFrameTime) / 1000);
     lastFrameTime = now;
 
@@ -476,7 +580,13 @@ async function bootstrap(): Promise<void> {
       hud.updateVideoState(video.currentTime, video.duration, video.paused);
     }
 
-    if (video.readyState >= 2 && captureCtx && templateCount > 0) {
+    const canSampleFrame =
+      video.readyState >= 2 &&
+      captureCtx &&
+      templateCount > 0 &&
+      (currentSource === 'camera' || !video.paused || needsReloc);
+
+    if (canSampleFrame) {
       const vw = video.videoWidth || 640;
       const vh = video.videoHeight || 480;
       const scale = vw > 640 ? 640 / vw : 1;
@@ -503,12 +613,11 @@ async function bootstrap(): Promise<void> {
           lastCaptureW = cw;
           lastCaptureH = ch;
           const wasTracking = currentState === 'TRACKING' && !needsReloc;
-          // Sync-track mode: pause playing video briefly during single ViT pass for 0-frame jump
-          if (currentSource !== 'camera' && needsReloc && !video.paused) {
+          if (!usingMock && currentSource !== 'camera' && needsReloc && !video.paused) {
             video.pause();
             syncPausedForReloc = true;
           }
-          const roiSize = Math.min(cw, ch, Math.round(Math.min(cw, ch) * 0.88));
+          const roiSize = Math.min(cw, ch, Math.round(Math.min(cw, ch) * 0.84));
           const roiX = Math.floor((cw - roiSize) / 2);
           const roiY = Math.floor((ch - roiSize) / 2);
           worker
@@ -602,9 +711,8 @@ async function bootstrap(): Promise<void> {
     arRenderer.updatePose(lastPoseR, lastPoseT, poseVisible);
     arRenderer.render(now);
 
-    const euler = extractEulerDegrees(lastPoseR, refPoseR);
+    const euler = extractEulerDegrees(lastPoseR, refPoseR, eulerScratch);
     drawFxOverlay(euler.pitchDeg, euler.yawDeg, euler.rollDeg);
-    hud.setTrackingVisualState(currentState);
     hud.updatePoseAngles(euler.pitchDeg, euler.yawDeg, euler.rollDeg, lastPoseT);
 
     hud.updateMetrics({
@@ -616,9 +724,11 @@ async function bootstrap(): Promise<void> {
       precision: enginePrecision,
       templateCount,
     });
+
+    scheduleNextFrame();
   };
 
-  requestAnimationFrame(loop);
+  scheduleNextFrame();
 }
 
 bootstrap();

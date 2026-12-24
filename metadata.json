@@ -1,0 +1,7 @@
+{
+  "name": "Mobile CAD 6-DoF Pose",
+  "description": "100% client-side 6-DoF CAD object pose estimation and holographic AR tracking with desktop and mobile mode switching.",
+  "requestFramePermissions": [
+    "camera"
+  ]
+}

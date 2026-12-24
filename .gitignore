@@ -11,10 +11,14 @@ py_tools/__pycache__/
 py_tools/artifacts/
 web/public/models/*.safetensors
 
-# Node / Vite
+# Node / Vite / Testing
+node_modules/
 web/node_modules/
 web/dist/
 web/.vite/
+bun.lock
+.playwright-cli/
+.aistudio/
 
 # OS / IDE / Logs
 .DS_Store
