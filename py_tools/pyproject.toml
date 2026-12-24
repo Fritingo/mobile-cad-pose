@@ -1,0 +1,17 @@
+[project]
+name = "py-tools"
+version = "0.1.0"
+description = "Toolchain, model export, and golden tensor verification for LingBot-Vision ViT-S"
+requires-python = ">=3.11"
+dependencies = [
+    "torch",
+    "safetensors",
+    "huggingface-hub",
+    "omegaconf",
+    "numpy",
+    "pillow",
+    "pyyaml",
+]
+
+[tool.uv]
+package = false

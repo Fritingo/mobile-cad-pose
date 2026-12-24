@@ -1,0 +1,22 @@
+[package]
+name = "pose-tracker"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["wasm"]
+wasm = ["dep:wasm-bindgen"]
+
+[dependencies]
+optical-flow-lk = "0.6"
+lambda-twist = "0.7"
+sqpnp = "0.4"
+nalgebra = "0.34"
+image = { version = "0.25", default-features = false }
+cv-core = "0.15"
+glam = "0.30"
+rand = { version = "0.8", default-features = false, features = ["small_rng"] }
+wasm-bindgen = { version = "0.2", optional = true }

@@ -1,0 +1,20 @@
+[package]
+name = "lingbot-vit"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+default = ["native-wgpu"]
+native-wgpu = ["burn/wgpu"]
+webgpu = ["burn/webgpu", "burn-wgpu/webgpu"]
+flex-cpu = ["burn/flex", "burn/simd"]
+
+[dependencies]
+burn = { version = "0.22.1", default-features = false, features = ["std"] }
+burn-wgpu = { version = "0.22.1", default-features = false, features = ["std"] }
+safetensors = "0.8"
+half = "2"
+thiserror = "2"
+
+[dev-dependencies]
+pollster = "0.4"

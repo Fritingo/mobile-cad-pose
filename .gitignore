@@ -1,0 +1,22 @@
+# Rust / WASM build outputs
+/target/
+crates/*/pkg/
+web/src/wasm/
+**/*.rs.bk
+
+# Python / uv / vendor / large weights
+py_tools/.venv/
+py_tools/vendor/
+py_tools/__pycache__/
+py_tools/artifacts/
+web/public/models/*.safetensors
+
+# Node / Vite
+web/node_modules/
+web/dist/
+web/.vite/
+
+# OS / IDE / Logs
+.DS_Store
+Thumbs.db
+*.log

@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = ["crates/lingbot-vit", "crates/pose-tracker", "crates/web-engine"]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.release.package."*"]
+opt-level = 3
