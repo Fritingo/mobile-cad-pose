@@ -21,5 +21,20 @@ export default defineConfig({
   build: {
     target: 'es2022',
     outDir: 'dist',
+    assetsInlineLimit: 4096,
+    chunkSizeWarningLimit: 700,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes('node_modules/three/examples/jsm/loaders/GLTFLoader')) {
+            return 'vendor-gltf';
+          }
+          if (id.includes('node_modules/three')) {
+            return 'vendor-three';
+          }
+          return undefined;
+        },
+      },
+    },
   },
 });

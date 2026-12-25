@@ -1,25 +1,39 @@
 import type {
+  WorkerInitProgress,
   WorkerMethod,
+  WorkerOutboundMessage,
+  WorkerProgressMessage,
   WorkerRequest,
   WorkerRequestMap,
-  WorkerResponse,
   WorkerResponseMap,
 } from './types';
+
+function isProgressMessage(msg: WorkerOutboundMessage): msg is WorkerProgressMessage {
+  return 'type' in msg && msg.type === 'progress';
+}
+
+interface PendingCall {
+  resolve: (v: unknown) => void;
+  reject: (e: Error) => void;
+  onProgress?: (progress: WorkerInitProgress) => void;
+}
 
 export class PoseWorkerClient {
   private worker: Worker;
   private nextId = 1;
-  private pending = new Map<
-    number,
-    { resolve: (v: unknown) => void; reject: (e: Error) => void }
-  >();
+  private pending = new Map<number, PendingCall>();
 
   constructor() {
     this.worker = new Worker(new URL('./worker.ts', import.meta.url), {
       type: 'module',
     });
-    this.worker.onmessage = (event: MessageEvent<WorkerResponse>) => {
+    this.worker.onmessage = (event: MessageEvent<WorkerOutboundMessage>) => {
       const msg = event.data;
+      if (isProgressMessage(msg)) {
+        const entry = this.pending.get(msg.id);
+        entry?.onProgress?.(msg.progress);
+        return;
+      }
       const entry = this.pending.get(msg.id);
       if (!entry) return;
       this.pending.delete(msg.id);
@@ -42,6 +56,7 @@ export class PoseWorkerClient {
     method: M,
     payload: WorkerRequestMap[M],
     transfer?: Transferable[],
+    onProgress?: (progress: WorkerInitProgress) => void,
   ): Promise<WorkerResponseMap[M]> {
     const id = this.nextId++;
     const req: WorkerRequest<M> = { id, method, payload };
@@ -49,6 +64,7 @@ export class PoseWorkerClient {
       this.pending.set(id, {
         resolve: resolve as (v: unknown) => void,
         reject,
+        onProgress,
       });
       if (transfer && transfer.length > 0) {
         this.worker.postMessage(req, transfer);

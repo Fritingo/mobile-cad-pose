@@ -21,16 +21,60 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Setup Rust (wasm32-unknown-unknown)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install wasm-pack
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack
+
+      - name: Build Rust WASM engine (+simd128)
+        run: wasm-pack build crates/web-engine --target web --release --out-dir ../../web/src/wasm
+
+      - name: Cache LingBot-ViT-S F16 model weights
+        id: cache-weights
+        uses: actions/cache@v4
+        with:
+          path: web/public/models/lingbot_vits_f16.safetensors
+          key: lingbot-vits-f16-${{ hashFiles('scripts/fetch_weights.py') }}
+
+      - name: Fetch & export LingBot-ViT-S F16 model weights
+        if: steps.cache-weights.outputs.cache-hit != 'true'
+        run: python3 scripts/fetch_weights.py
+
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: '22'
 
-      - name: Install dependencies
+      - name: Cache npm downloads
+        uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: ${{ runner.os }}-npm-${{ hashFiles('package.json', 'web/package.json') }}
+          restore-keys: |
+            ${{ runner.os }}-npm-
+
+      - name: Install web dependencies
         run: npm install
 
       - name: Typecheck & build web app
         run: npm run build
+
+      - name: Verify WASM and model weights in dist artifact
+        run: |
+          set -euo pipefail
+          test -s web/dist/models/lingbot_vits_f16.safetensors
+          ls -lh web/dist/models/lingbot_vits_f16.safetensors
+          WASM_FILE="$(find web/dist -type f -name 'web_engine_bg*.wasm' -size +100k | head -n 1)"
+          test -n "$WASM_FILE"
+          ls -lh "$WASM_FILE"
 
       - name: Setup Pages
         uses: actions/configure-pages@v5

@@ -20,6 +20,14 @@ import {
   serializeTemplateBankBinary,
 } from './templateBank';
 import type { TemplateViewEntry } from './types';
+import {
+  formatBytesMb,
+  formatEngineLabel,
+  formatEngineShortName,
+  isCacheMetadataFresh,
+  isValidSafetensorsHeader,
+  resolveWorkerAssetUrl,
+} from './weightUtils';
 
 test('resolveLayoutMode handles explicit desktop/mobile and responsive auto breakpoints', () => {
   assert.equal(resolveLayoutMode('desktop', 390, 844), 'desktop');
@@ -110,4 +118,62 @@ test('LBT1 binary serialization and Float16 LUT round-trip preserves tokens and 
   for (let i = 0; i < tokens.length; i++) {
     assert.ok(Math.abs(decoded[0].tokens[i] - tokens[i]) < 2e-3);
   }
+});
+
+test('resolveWorkerAssetUrl avoids /assets/models/ 404 in bundled workers on GitHub Pages', () => {
+  const appBase = 'https://fritingo.github.io/mobile-cad-pose/';
+  const workerHref = 'https://fritingo.github.io/mobile-cad-pose/assets/worker-abc123.js';
+
+  assert.equal(
+    resolveWorkerAssetUrl('./models/lingbot_vits_f16.safetensors', appBase, workerHref),
+    'https://fritingo.github.io/mobile-cad-pose/models/lingbot_vits_f16.safetensors',
+  );
+  assert.equal(
+    resolveWorkerAssetUrl('./assets/web_engine_bg-xyz.wasm', appBase, workerHref),
+    'https://fritingo.github.io/mobile-cad-pose/assets/web_engine_bg-xyz.wasm',
+  );
+  assert.equal(
+    resolveWorkerAssetUrl('web_engine_bg-xyz.wasm', appBase, workerHref),
+    'https://fritingo.github.io/mobile-cad-pose/assets/web_engine_bg-xyz.wasm',
+  );
+  assert.equal(
+    resolveWorkerAssetUrl('https://cdn.example.com/model.safetensors', appBase, workerHref),
+    'https://cdn.example.com/model.safetensors',
+  );
+  assert.equal(
+    resolveWorkerAssetUrl('/src/wasm/web_engine_bg.wasm', 'http://localhost:3000/', 'http://localhost:3000/src/worker.ts'),
+    'http://localhost:3000/src/wasm/web_engine_bg.wasm',
+  );
+});
+
+test('isValidSafetensorsHeader accepts valid headers and rejects HTML/corrupt payloads', () => {
+  const html = new TextEncoder().encode('<!doctype html><html>404 Not Found</html>');
+  assert.equal(isValidSafetensorsHeader(html, 16), false);
+
+  const validHeader = new TextEncoder().encode('{"__metadata__":{"format":"pt"}}');
+  const buf = new Uint8Array(8 + validHeader.byteLength + 64);
+  const dv = new DataView(buf.buffer);
+  dv.setUint32(0, validHeader.byteLength, true);
+  dv.setUint32(4, 0, true);
+  buf.set(validHeader, 8);
+  assert.equal(isValidSafetensorsHeader(buf, 32), true);
+  assert.equal(isValidSafetensorsHeader(buf, 1_000_000), false);
+});
+
+test('isCacheMetadataFresh handles matching, stale, and offline HEAD metadata', () => {
+  const cached = { etag: '"abc"', lastModified: 'Mon, 01 Jan 2026 00:00:00 GMT', byteLength: 43363544 };
+  assert.equal(isCacheMetadataFresh(cached, null), true);
+  assert.equal(isCacheMetadataFresh(cached, { etag: '"abc"', contentLength: 43363544 }), true);
+  assert.equal(isCacheMetadataFresh(cached, { etag: '"def"', contentLength: 43363544 }), false);
+  assert.equal(isCacheMetadataFresh(cached, { etag: '"abc"', contentLength: 12345 }), false);
+});
+
+test('engine label and byte formatting helpers produce clean HUD text', () => {
+  assert.equal(formatBytesMb(43_363_544), '41.4 MB');
+  assert.equal(formatEngineShortName('webgpu-f16'), 'WebGPU f16');
+  assert.equal(formatEngineShortName('webgpu-f32'), 'WebGPU f32');
+  assert.equal(formatEngineShortName('wasm-simd-f32'), 'WASM SIMD');
+  assert.equal(formatEngineShortName('mock'), 'Sim Preview');
+  assert.equal(formatEngineLabel('webgpu-f16', 42), 'WebGPU f16 · 42v');
+  assert.equal(formatEngineLabel('--', 0, true), 'Loading...');
 });

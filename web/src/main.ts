@@ -8,12 +8,19 @@ import type { InputSource, UnitScaleChoice } from './hud';
 import { sha256Hex } from './indexedDbCache';
 import { parseLayoutPreference, resolveLayoutMode } from './layoutMode';
 import type { LayoutPreference } from './layoutMode';
-import { DEFAULT_WEIGHTS_F16_URL, DEMO_VIDEO_URL, TARGET_MODEL_PRESETS } from './presets';
+import {
+  DEFAULT_WEIGHTS_CACHE_KEY,
+  DEMO_VIDEO_URL,
+  getAppBaseUrl,
+  getDefaultWeightUrls,
+  TARGET_MODEL_PRESETS,
+} from './presets';
 import { ArOverlayRenderer } from './renderer';
 import { buildTemplateBank, serializeTemplateBankBinary } from './templateBank';
 import { runAutotest } from './testHarness';
 import { UNIT_SCALE_FACTORS } from './types';
-import type { CameraIntrinsics, TrackingState, UnitScale } from './types';
+import type { CameraIntrinsics, TrackingState, UnitScale, WorkerInitProgress } from './types';
+import { formatEngineShortName } from './weightUtils';
 import { PoseWorkerClient } from './workerClient';
 
 const LAYOUT_STORAGE_KEY = 'mobile-cad-pose:layout-pref';
@@ -40,6 +47,8 @@ let intrinsicsOverride: Partial<CameraIntrinsics> | null = null;
 let templateCount = 0;
 let enginePrecision = '--';
 let usingMock = false;
+let engineReady = false;
+let engineInitializing = false;
 let currentState: TrackingState = 'INIT';
 let lastVitMs = 0;
 let lastTrackMs = 0;
@@ -162,39 +171,70 @@ function prepareCadModel(
   return { group, effectiveScale, size };
 }
 
+let rebuildInFlight: Promise<void> | null = null;
+let rebuildQueued = false;
+
 async function rebuildCurrentCadTemplates(): Promise<void> {
   if (!currentCadRaw || !currentModelHash) return;
-  const { group, effectiveScale, size } = prepareCadModel(
-    currentCadRaw,
-    currentUnitChoice,
-    currentTargetLongestDimM,
-  );
+  if (rebuildInFlight) {
+    rebuildQueued = true;
+    await rebuildInFlight;
+    return;
+  }
 
-  hud.setBbox(size.x, size.y, size.z);
-  arRenderer.setCadObject(group);
+  const runOnce = async () => {
+    if (!currentCadRaw || !currentModelHash) return;
+    const { group, effectiveScale, size } = prepareCadModel(
+      currentCadRaw,
+      currentUnitChoice,
+      currentTargetLongestDimM,
+    );
 
-  hud.setStatus('Loading 42-view templates...');
-  const { views, source } = await buildTemplateBank(
-    group,
-    currentModelHash,
-    effectiveScale,
-    worker,
-    (done, total) => {
-      hud.setStatus(`Templates ${done}/${total}`);
-    },
-    usingMock,
-    enginePrecision,
-    currentPrebuiltTemplateUrl,
-  );
-  templateCount = views.length;
-  needsReloc = true;
-  hud.setStatus(
-    source === 'prebuilt'
-      ? 'Templates ready (prebuilt)'
-      : source === 'indexeddb'
-        ? 'Templates ready (cache)'
-        : 'Templates ready',
-  );
+    hud.setBbox(size.x, size.y, size.z);
+    arRenderer.setCadObject(group);
+
+    // Defer worker template upload until engine weights finish initializing
+    if (!engineReady) {
+      return;
+    }
+
+    hud.setStatus('載入 42 視角特徵模板...');
+    const { views, source } = await buildTemplateBank(
+      group,
+      currentModelHash,
+      effectiveScale,
+      worker,
+      (done, total) => {
+        hud.setStatus(`模板特徵 ${done}/${total}`);
+      },
+      usingMock,
+      enginePrecision,
+      currentPrebuiltTemplateUrl,
+    );
+    templateCount = views.length;
+    needsReloc = true;
+    const engineName = formatEngineShortName(enginePrecision);
+    hud.setStatus(
+      source === 'prebuilt'
+        ? `${engineName} · 模板就緒 (預建)`
+        : source === 'indexeddb'
+          ? `${engineName} · 模板就緒 (快取)`
+          : `${engineName} · 模板就緒`,
+    );
+  };
+
+  rebuildInFlight = (async () => {
+    try {
+      do {
+        rebuildQueued = false;
+        await runOnce();
+      } while (rebuildQueued);
+    } finally {
+      rebuildInFlight = null;
+    }
+  })();
+
+  await rebuildInFlight;
 }
 
 async function loadGlbFromBuffer(buffer: ArrayBuffer, targetLongestDimM: number | null): Promise<void> {
@@ -214,7 +254,9 @@ async function loadPresetModel(presetId: string): Promise<void> {
     currentPresetLabel = preset.label;
     currentPrebuiltTemplateUrl = preset.prebuiltTemplateUrl;
     hud.setActiveModelLabel(preset.label);
-    hud.setStatus(`Loading ${preset.label}...`);
+    if (engineReady) {
+      hud.setStatus(`載入模型 ${preset.label}...`);
+    }
     const resp = await fetch(preset.url);
     if (!resp.ok) {
       throw new Error(`HTTP ${resp.status} for ${preset.url}`);
@@ -222,8 +264,95 @@ async function loadPresetModel(presetId: string): Promise<void> {
     const buffer = await resp.arrayBuffer();
     await loadGlbFromBuffer(buffer, preset.targetLongestDimM);
   } catch (err) {
-    hud.setStatus('Preset load failed');
+    hud.setStatus('預設模型載入失敗');
     console.error('Preset load error:', err);
+  }
+}
+
+async function initializeEngine(forceRefresh = false): Promise<void> {
+  if (engineInitializing) return;
+  engineInitializing = true;
+  engineReady = false;
+  templateCount = 0;
+  poseVisible = false;
+  currentState = 'INIT';
+  hud.hideNotice();
+  hud.setWeightCacheInfo('loading');
+  hud.setStatus(forceRefresh ? '重新下載模型權重...' : '載入模型權重中...');
+
+  const onProgress = (progress: WorkerInitProgress) => {
+    hud.setLoadingProgress(progress);
+    if (progress.phase === 'download' && progress.totalBytes) {
+      const pct = Math.min(100, Math.round(((progress.loadedBytes ?? 0) / progress.totalBytes) * 100));
+      hud.setStatus(`下載權重 ${pct}%...`);
+    } else if (progress.phase === 'init') {
+      hud.setStatus('初始化推論引擎...');
+    }
+  };
+
+  try {
+    const modelUrls = getDefaultWeightUrls();
+    const initRes = await worker.call(
+      'init',
+      {
+        modelUrls,
+        appBaseUrl: getAppBaseUrl(),
+        preferF16: true,
+        cacheKey: DEFAULT_WEIGHTS_CACHE_KEY,
+        forceRefresh,
+      },
+      undefined,
+      onProgress,
+    );
+
+    enginePrecision = initRes.precision;
+    usingMock = initRes.usingMock;
+    engineReady = true;
+
+    hud.setWeightCacheInfo(
+      initRes.weightSource ?? 'none',
+      initRes.weightBytes,
+      initRes.backendInfo,
+    );
+
+    if (usingMock) {
+      hud.hideLoadingProgress();
+      if (initRes.initError) {
+        console.warn('[engine] falling back to preview sim:', initRes.initError);
+      }
+      hud.showMockWarning(initRes.initError);
+      hud.setStatus('預覽模擬模式就緒');
+    } else {
+      window.setTimeout(() => hud.hideLoadingProgress(), 350);
+      if (initRes.backendInfo) {
+        console.info('[engine] backend:', initRes.backendInfo);
+      }
+      if (enginePrecision === 'wasm-simd-f32') {
+        hud.showCpuBackendNotice(initRes.backendInfo, initRes.weightSource);
+      } else {
+        hud.hideNotice();
+      }
+      const cacheSuffix = initRes.weightSource === 'indexeddb' ? ' (快取)' : '';
+      hud.setStatus(`${formatEngineShortName(enginePrecision)} 就緒${cacheSuffix}`);
+    }
+
+    if (currentCadRaw && currentModelHash) {
+      await rebuildCurrentCadTemplates();
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    enginePrecision = 'mock';
+    usingMock = true;
+    engineReady = true;
+    hud.hideLoadingProgress();
+    hud.setWeightCacheInfo('none');
+    hud.showMockWarning(msg);
+    hud.setStatus('預覽模擬模式就緒');
+    if (currentCadRaw && currentModelHash) {
+      await rebuildCurrentCadTemplates();
+    }
+  } finally {
+    engineInitializing = false;
   }
 }
 
@@ -281,7 +410,7 @@ async function startCamera(): Promise<boolean> {
   video.removeAttribute('src');
   video.loop = false;
   if (!navigator.mediaDevices?.getUserMedia) {
-    hud.setStatus('No camera API');
+    hud.setStatus('瀏覽器不支援相機 API');
     return false;
   }
   try {
@@ -300,7 +429,7 @@ async function startCamera(): Promise<boolean> {
     return true;
   } catch (err) {
     console.warn('Camera permission/init failed:', err);
-    hud.setStatus('Camera unavailable');
+    hud.setStatus('無法存取相機');
     return false;
   }
 }
@@ -315,10 +444,14 @@ async function loadVideoSource(url: string, label: string): Promise<void> {
     await video.play();
     handleResize();
     needsReloc = true;
-    hud.setStatus(label);
+    if (engineReady) {
+      hud.setStatus(label);
+    }
   } catch (err) {
     console.warn('Video play failed:', err);
-    hud.setStatus('Click Play to start video');
+    if (engineReady) {
+      hud.setStatus('點擊播放以開始影片');
+    }
   }
 }
 
@@ -327,12 +460,12 @@ const hud = new PoseHud(hudRoot, {
     currentSource = source;
     if (source === 'demo') {
       hud.setSelectedPreset('dualsense');
-      await loadVideoSource(DEMO_VIDEO_URL, 'Demo video active');
+      await loadVideoSource(DEMO_VIDEO_URL, '示範影片播放中');
       await loadPresetModel('dualsense');
     } else if (source === 'camera') {
       await startCamera();
     } else if (source === 'upload_video' && uploadedVideoUrl) {
-      await loadVideoSource(uploadedVideoUrl, 'Uploaded video active');
+      await loadVideoSource(uploadedVideoUrl, '已載入自訂影片');
     }
   },
   onVideoUpload: async (file) => {
@@ -340,7 +473,7 @@ const hud = new PoseHud(hudRoot, {
     uploadedVideoUrl = URL.createObjectURL(file);
     currentSource = 'upload_video';
     hud.setActiveSource('upload_video');
-    await loadVideoSource(uploadedVideoUrl, `Video: ${file.name}`);
+    await loadVideoSource(uploadedVideoUrl, `影片: ${file.name}`);
   },
   onPresetSelect: async (presetId) => {
     await loadPresetModel(presetId);
@@ -348,14 +481,14 @@ const hud = new PoseHud(hudRoot, {
   onGlbUpload: async (file) => {
     try {
       currentPresetId = null;
-      currentPresetLabel = file.name.replace(/\.glb$/i, '');
+      currentPresetLabel = file.name.replace(/\.(glb|gltf)$/i, '');
       currentPrebuiltTemplateUrl = undefined;
       hud.setActiveModelLabel(currentPresetLabel);
-      hud.setStatus('Loading GLB...');
+      hud.setStatus('載入自訂 3D 模型...');
       const buffer = await file.arrayBuffer();
       await loadGlbFromBuffer(buffer, null);
     } catch (err) {
-      hud.setStatus('GLB load failed');
+      hud.setStatus('GLB 載入失敗');
       console.error('GLB load error:', err);
     }
   },
@@ -405,6 +538,9 @@ const hud = new PoseHud(hudRoot, {
       ...(typeof next.brackets === 'boolean' ? { brackets: next.brackets } : {}),
       ...(typeof next.axes === 'boolean' ? { axes: next.axes } : {}),
     });
+  },
+  onRetryWeights: (forceRefresh) => {
+    void initializeEngine(forceRefresh);
   },
 });
 
@@ -463,7 +599,6 @@ function drawFxOverlay(pitchDeg: number, yawDeg: number, rollDeg: number): void 
     const sx = w / Math.max(1, lastCaptureW);
     const sy = h / Math.max(1, lastCaptureH);
 
-    // Outer translucent halo pass
     fxCtx.fillStyle = 'rgba(16, 255, 152, 0.28)';
     fxCtx.beginPath();
     for (let i = 0; i + 1 < lastPoints2d.length; i += 2) {
@@ -474,7 +609,6 @@ function drawFxOverlay(pitchDeg: number, yawDeg: number, rollDeg: number): void 
     }
     fxCtx.fill();
 
-    // Inner sharp core pass
     fxCtx.fillStyle = '#10ff98';
     fxCtx.beginPath();
     for (let i = 0; i + 1 < lastPoints2d.length; i += 2) {
@@ -518,6 +652,10 @@ window.addEventListener('keydown', (event) => {
   if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
   if (event.key === 'h' || event.key === 'H') {
     hud.toggleHudCollapsed();
+  } else if (event.key === 'r' || event.key === 'R') {
+    needsReloc = true;
+  } else if (event.key === '0') {
+    refPoseR = [...lastPoseR];
   } else if (event.key === ' ' && currentSource !== 'camera') {
     event.preventDefault();
     if (video.paused) {
@@ -533,31 +671,23 @@ async function bootstrap(): Promise<void> {
   window.addEventListener('resize', handleResize);
   handleResize();
 
-  hud.setStatus('Initializing engine...');
-  const initRes = await worker.call('init', {
-    modelUrl: DEFAULT_WEIGHTS_F16_URL,
-    preferF16: true,
-  });
-  enginePrecision = initRes.precision;
-  usingMock = initRes.usingMock;
-  if (usingMock) {
-    hud.showMockWarning(initRes.initError);
-  } else if (enginePrecision === 'wasm-simd-f32') {
-    hud.showCpuBackendNotice(initRes.backendInfo);
-  }
-  hud.setStatus(usingMock ? 'Preview simulation ready' : `Engine ready (${enginePrecision})`);
-
   const params = new URLSearchParams(window.location.search);
   if (params.get('autotest') === '1') {
+    await initializeEngine(false);
     await runAutotest(worker, arRenderer, hud, enginePrecision, usingMock);
     return;
   }
 
-  // Default on launch: PS5 demo video + PS5 DualSense preset
+  // Non-blocking startup: begin demo video, default CAD mesh, and real WASM/weights load in parallel
+  // so users immediately see smooth video playback with a live download/init progress bar.
   hud.setActiveSource('demo');
   hud.setSelectedPreset('dualsense');
-  await loadVideoSource(DEMO_VIDEO_URL, 'Demo video active');
-  await loadPresetModel('dualsense');
+
+  const enginePromise = initializeEngine(false);
+  const mediaPromise = Promise.all([
+    loadVideoSource(DEMO_VIDEO_URL, '示範影片播放中'),
+    loadPresetModel('dualsense'),
+  ]);
 
   let lastFrameTime = performance.now();
   let lastRelocTime = 0;
@@ -581,6 +711,7 @@ async function bootstrap(): Promise<void> {
     }
 
     const canSampleFrame =
+      engineReady &&
       video.readyState >= 2 &&
       captureCtx &&
       templateCount > 0 &&
@@ -723,12 +854,14 @@ async function bootstrap(): Promise<void> {
       inlierRatio: lastInlierRatio,
       precision: enginePrecision,
       templateCount,
+      loading: engineInitializing,
     });
 
     scheduleNextFrame();
   };
 
   scheduleNextFrame();
+  await Promise.allSettled([enginePromise, mediaPromise]);
 }
 
 bootstrap();

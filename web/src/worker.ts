@@ -1,14 +1,31 @@
 /// <reference lib="webworker" />
 
+import {
+  clearCachedWeights,
+  getCachedWeights,
+  putCachedWeights,
+  sha256Hex,
+} from './indexedDbCache';
 import { computeSimulatedPose } from './layoutMode';
+import { DEFAULT_WEIGHTS_CACHE_KEY, ESTIMATED_WEIGHTS_F16_BYTES } from './presets';
 import type {
   EnginePrecision,
   RelocalizeResult,
   TrackResult,
+  WeightLoadSource,
+  WorkerInitProgress,
   WorkerMethod,
+  WorkerProgressMessage,
   WorkerRequest,
   WorkerResponse,
+  WorkerResponseMap,
 } from './types';
+import {
+  isCacheMetadataFresh,
+  isValidSafetensorsHeader,
+  resolveWorkerAssetUrl,
+} from './weightUtils';
+import type { RemoteWeightMetadata } from './weightUtils';
 
 interface WasmMemory {
   buffer: ArrayBuffer;
@@ -48,9 +65,9 @@ interface WasmModuleExports {
   };
 }
 
-// Optional dynamic glob imports so static web builds (such as GitHub Pages)
-// compile and run smoothly when Rust wasm-pack outputs are absent, while
-// loading the native Burn WASM engine automatically whenever built.
+// Optional dynamic glob imports so static web builds compile even if wasm-pack
+// outputs are absent, while loading the native Burn WASM engine automatically
+// whenever built into `web/src/wasm/`.
 const wasmJsModules = import.meta.glob<WasmModuleExports>('./wasm/web_engine.js');
 const wasmBinModules = import.meta.glob<string>('./wasm/web_engine_bg.wasm', {
   query: '?url',
@@ -64,6 +81,11 @@ let allocatedW = 0;
 let allocatedH = 0;
 let mockTemplateCount = 0;
 let simClockSec = 0;
+
+function emitProgress(reqId: number, progress: WorkerInitProgress): void {
+  const msg: WorkerProgressMessage = { type: 'progress', id: reqId, progress };
+  self.postMessage(msg);
+}
 
 function ensureFrameBuffer(rgba: Uint8Array, width: number, height: number): void {
   if (!engine || !wasmMemory) return;
@@ -106,61 +128,362 @@ function normalizePrecision(raw: string): EnginePrecision {
   return 'wasm-simd-f32';
 }
 
-async function handleInit(
-  modelUrl: string,
-  preferF16: boolean,
-): Promise<{
-  precision: EnginePrecision;
-  usingMock: boolean;
-  backendInfo?: string;
-  initError?: string;
-}> {
+async function fetchRemoteHeadMetadata(url: string): Promise<RemoteWeightMetadata | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 2500);
   try {
+    const resp = await fetch(url, {
+      method: 'HEAD',
+      cache: 'no-cache',
+      signal: controller.signal,
+    });
+    if (!resp.ok) return null;
+    const contentLengthHeader = resp.headers.get('content-length');
+    const parsedLength = contentLengthHeader ? Number(contentLengthHeader) : null;
+    return {
+      etag: resp.headers.get('etag'),
+      lastModified: resp.headers.get('last-modified'),
+      contentLength:
+        typeof parsedLength === 'number' && Number.isFinite(parsedLength) && parsedLength > 0
+          ? parsedLength
+          : null,
+    };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+interface DownloadedWeights {
+  buffer: ArrayBuffer;
+  url: string;
+  etag?: string;
+  lastModified?: string;
+}
+
+async function downloadWeightsStreaming(
+  url: string,
+  reqId: number,
+): Promise<DownloadedWeights> {
+  const resp = await fetch(url);
+  if (!resp.ok) {
+    throw new Error(`Model weights unavailable (HTTP ${resp.status})`);
+  }
+
+  const contentType = (resp.headers.get('content-type') ?? '').toLowerCase();
+  if (contentType.includes('text/html')) {
+    throw new Error('Model weights URL returned HTML instead of safetensors');
+  }
+
+  const etag = resp.headers.get('etag') ?? undefined;
+  const lastModified = resp.headers.get('last-modified') ?? undefined;
+  const contentLengthHeader = resp.headers.get('content-length');
+  const contentLength = contentLengthHeader ? Number(contentLengthHeader) : 0;
+  const reportedTotal =
+    Number.isFinite(contentLength) && contentLength > 0
+      ? contentLength
+      : ESTIMATED_WEIGHTS_F16_BYTES;
+
+  emitProgress(reqId, {
+    phase: 'download',
+    loadedBytes: 0,
+    totalBytes: reportedTotal,
+    source: 'network',
+    detail: '下載模型權重 (LingBot-ViT-S)',
+  });
+
+  if (!resp.body) {
+    const buffer = await resp.arrayBuffer();
+    emitProgress(reqId, {
+      phase: 'download',
+      loadedBytes: buffer.byteLength,
+      totalBytes: buffer.byteLength,
+      source: 'network',
+      detail: '下載完成',
+    });
+    return { buffer, url, etag, lastModified };
+  }
+
+  const reader = resp.body.getReader();
+  let lastEmitMs = 0;
+
+  // When Content-Length is known, write directly into a single pre-allocated buffer
+  // to avoid doubling peak RAM on mobile devices.
+  if (Number.isFinite(contentLength) && contentLength > 0) {
+    const out = new Uint8Array(contentLength);
+    let offset = 0;
+    let overflowChunks: Uint8Array[] | null = null;
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+
+      if (!overflowChunks && offset + value.byteLength <= out.byteLength) {
+        out.set(value, offset);
+        offset += value.byteLength;
+      } else {
+        if (!overflowChunks) {
+          overflowChunks = [out.subarray(0, offset)];
+        }
+        overflowChunks.push(value);
+        offset += value.byteLength;
+      }
+
+      const now = performance.now();
+      if (now - lastEmitMs >= 65) {
+        lastEmitMs = now;
+        emitProgress(reqId, {
+          phase: 'download',
+          loadedBytes: offset,
+          totalBytes: Math.max(reportedTotal, offset),
+          source: 'network',
+          detail: '下載模型權重 (LingBot-ViT-S)',
+        });
+      }
+    }
+
+    let finalBuffer: ArrayBuffer;
+    if (overflowChunks) {
+      const merged = new Uint8Array(offset);
+      let pos = 0;
+      for (const chunk of overflowChunks) {
+        merged.set(chunk, pos);
+        pos += chunk.byteLength;
+      }
+      finalBuffer = merged.buffer;
+    } else if (offset === out.byteLength) {
+      finalBuffer = out.buffer;
+    } else {
+      finalBuffer = out.slice(0, offset).buffer;
+    }
+
+    emitProgress(reqId, {
+      phase: 'download',
+      loadedBytes: finalBuffer.byteLength,
+      totalBytes: finalBuffer.byteLength,
+      source: 'network',
+      detail: '下載完成',
+    });
+    return { buffer: finalBuffer, url, etag, lastModified };
+  }
+
+  // Fallback for responses without Content-Length (e.g. chunked transfer)
+  const chunks: Uint8Array[] = [];
+  let loaded = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!value || value.byteLength === 0) continue;
+    chunks.push(value);
+    loaded += value.byteLength;
+
+    const now = performance.now();
+    if (now - lastEmitMs >= 65) {
+      lastEmitMs = now;
+      emitProgress(reqId, {
+        phase: 'download',
+        loadedBytes: loaded,
+        totalBytes: Math.max(reportedTotal, loaded),
+        source: 'network',
+        detail: '下載模型權重 (LingBot-ViT-S)',
+      });
+    }
+  }
+
+  const merged = new Uint8Array(loaded);
+  let pos = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, pos);
+    pos += chunk.byteLength;
+  }
+
+  emitProgress(reqId, {
+    phase: 'download',
+    loadedBytes: merged.byteLength,
+    totalBytes: merged.byteLength,
+    source: 'network',
+    detail: '下載完成',
+  });
+  return { buffer: merged.buffer, url, etag, lastModified };
+}
+
+async function handleInit(
+  reqId: number,
+  payload: WorkerRequest<'init'>['payload'],
+): Promise<WorkerResponseMap['init']> {
+  const preferF16 = payload.preferF16 ?? true;
+  const appBaseUrl = payload.appBaseUrl;
+  const cacheKey = payload.cacheKey ?? DEFAULT_WEIGHTS_CACHE_KEY;
+  const forceRefresh = payload.forceRefresh ?? false;
+
+  const rawUrls =
+    payload.modelUrls && payload.modelUrls.length > 0
+      ? payload.modelUrls
+      : [payload.modelUrl ?? './models/lingbot_vits_f16.safetensors'];
+  const candidateUrls = rawUrls.map((u) => resolveWorkerAssetUrl(u, appBaseUrl));
+
+  try {
+    emitProgress(reqId, {
+      phase: 'wasm',
+      detail: '載入 WASM 引擎模組...',
+    });
+
     const jsLoader = wasmJsModules['./wasm/web_engine.js'];
     const binLoader = wasmBinModules['./wasm/web_engine_bg.wasm'];
     if (!jsLoader || !binLoader) {
       throw new Error('WASM engine bundle not included in static build');
     }
 
-    const [wasmMod, wasmUrl] = await Promise.all([jsLoader(), binLoader()]);
-    const initOutput = await wasmMod.default({ module_or_path: wasmUrl });
-    wasmMemory = initOutput.memory;
-    engine = await wasmMod.WebPoseEngine.init();
+    if (!engine || !wasmMemory) {
+      const [wasmMod, rawWasmUrl] = await Promise.all([jsLoader(), binLoader()]);
+      const resolvedWasmUrl = resolveWorkerAssetUrl(rawWasmUrl, appBaseUrl);
+      const initOutput = await wasmMod.default({ module_or_path: resolvedWasmUrl });
+      wasmMemory = initOutput.memory;
+      engine = await wasmMod.WebPoseEngine.init();
+      allocatedW = 0;
+      allocatedH = 0;
+    }
     usingMock = false;
 
-    const resolvedUrl = new URL(modelUrl, self.location.href).toString();
-    const resp = await fetch(resolvedUrl);
-    if (!resp.ok) {
-      throw new Error(`Model weights unavailable (${resp.status})`);
+    if (forceRefresh) {
+      await clearCachedWeights(cacheKey);
     }
-    let buf: ArrayBuffer | null = await resp.arrayBuffer();
-    const bytes = new Uint8Array(buf);
-    const rawPrecision = engine.load_weights(bytes, preferF16);
+
+    // 1. Try IndexedDB weight cache first (validated with header + SHA-256 + HEAD metadata)
+    let weightBuf: ArrayBuffer | null = null;
+    let weightSource: WeightLoadSource = 'none';
+    let loadedUrl = candidateUrls[0];
+    let downloadedMeta: { etag?: string; lastModified?: string; sha256: string } | null = null;
+
+    if (!forceRefresh) {
+      emitProgress(reqId, {
+        phase: 'cache',
+        detail: '檢查本機權重快取...',
+      });
+      const cached = await getCachedWeights(cacheKey);
+      if (cached) {
+        const cachedBytes = new Uint8Array(cached.bytes);
+        if (isValidSafetensorsHeader(cachedBytes)) {
+          const [actualHash, remoteMeta] = await Promise.all([
+            sha256Hex(cached.bytes),
+            fetchRemoteHeadMetadata(candidateUrls[0]),
+          ]);
+          if (actualHash === cached.sha256 && isCacheMetadataFresh(cached, remoteMeta)) {
+            weightBuf = cached.bytes;
+            weightSource = 'indexeddb';
+            loadedUrl = cached.url;
+          }
+        }
+      }
+    }
+
+    // 2. Otherwise stream-download from candidate URLs in order
+    if (!weightBuf) {
+      const errors: string[] = [];
+      for (const url of candidateUrls) {
+        try {
+          const downloaded = await downloadWeightsStreaming(url, reqId);
+          const bytes = new Uint8Array(downloaded.buffer);
+          if (!isValidSafetensorsHeader(bytes)) {
+            throw new Error('Downloaded weights failed safetensors validation');
+          }
+          const sha256 = await sha256Hex(downloaded.buffer);
+          weightBuf = downloaded.buffer;
+          weightSource = 'network';
+          loadedUrl = downloaded.url;
+          downloadedMeta = {
+            etag: downloaded.etag,
+            lastModified: downloaded.lastModified,
+            sha256,
+          };
+          break;
+        } catch (err) {
+          errors.push(`${url}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+      if (!weightBuf) {
+        throw new Error(errors.join(' | ') || 'Model weights unavailable');
+      }
+    }
+
+    const weightBytes = weightBuf.byteLength;
+    emitProgress(reqId, {
+      phase: 'init',
+      loadedBytes: weightBytes,
+      totalBytes: weightBytes,
+      source: weightSource,
+      detail:
+        weightSource === 'indexeddb'
+          ? '已從快取載入權重，正在初始化推論引擎...'
+          : '正在解析權重並初始化 WebGPU / WASM SIMD 引擎...',
+    });
+
+    const bytesView = new Uint8Array(weightBuf);
+    const rawPrecision = engine.load_weights(bytesView, preferF16);
     const precision = normalizePrecision(rawPrecision);
-    // Immediately drop the ArrayBuffer reference to minimize mobile peak RAM.
-    buf = null;
+
+    // Persist freshly downloaded weights into IndexedDB before dropping JS ArrayBuffer reference.
+    if (weightSource === 'network' && downloadedMeta && weightBuf) {
+      await putCachedWeights(cacheKey, {
+        url: loadedUrl,
+        etag: downloadedMeta.etag,
+        lastModified: downloadedMeta.lastModified,
+        byteLength: weightBytes,
+        sha256: downloadedMeta.sha256,
+        bytes: weightBuf,
+      });
+    }
+
+    // Immediately drop ArrayBuffer reference to minimize mobile peak RAM.
+    weightBuf = null;
 
     const backendInfo =
       typeof engine.backend_info === 'function' ? engine.backend_info() : undefined;
 
-    return { precision, usingMock: false, backendInfo };
+    emitProgress(reqId, {
+      phase: 'ready',
+      loadedBytes: weightBytes,
+      totalBytes: weightBytes,
+      source: weightSource,
+      detail: `${precision} 就緒`,
+    });
+
+    return {
+      precision,
+      usingMock: false,
+      backendInfo,
+      weightSource,
+      weightBytes,
+      loadedUrl,
+    };
   } catch (err) {
     const initError = err instanceof Error ? err.message : String(err);
     engine = null;
     wasmMemory = null;
     usingMock = true;
-    return { precision: 'mock', usingMock: true, initError };
+    emitProgress(reqId, {
+      phase: 'fallback',
+      detail: initError,
+      source: 'none',
+    });
+    return {
+      precision: 'mock',
+      usingMock: true,
+      initError,
+      weightSource: 'none',
+    };
   }
 }
 
-async function dispatch<M extends WorkerMethod>(req: WorkerRequest<M>): Promise<WorkerResponse<M>['result']> {
+async function dispatch<M extends WorkerMethod>(
+  req: WorkerRequest<M>,
+): Promise<WorkerResponse<M>['result']> {
   switch (req.method) {
     case 'init': {
       const p = req.payload as WorkerRequest<'init'>['payload'];
-      return (await handleInit(
-        p.modelUrl ?? './models/lingbot_vits_f16.safetensors',
-        p.preferF16 ?? true,
-      )) as WorkerResponse<M>['result'];
+      return (await handleInit(req.id, p)) as WorkerResponse<M>['result'];
     }
     case 'extract_template_patches': {
       const p = req.payload as WorkerRequest<'extract_template_patches'>['payload'];

@@ -265,3 +265,70 @@ pub fn load_vit_from_safetensors(
         norm,
     })
 }
+
+#[cfg(all(test, feature = "flex-cpu"))]
+mod tests {
+    use super::*;
+    use crate::model::l2_normalize_patches;
+    use crate::rope::NUM_PATCHES;
+    use std::path::Path;
+
+    #[test]
+    fn load_f16_safetensors_and_forward_flex_cpu() {
+        let weights_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("web")
+            .join("public")
+            .join("models")
+            .join("lingbot_vits_f16.safetensors");
+        if !weights_path.is_file() {
+            eprintln!(
+                "Skipping test: {} not present (run `python3 scripts/fetch_weights.py`)",
+                weights_path.display()
+            );
+            return;
+        }
+
+        let bytes = std::fs::read(&weights_path).expect("failed to read f16 safetensors");
+        let device = Device::flex();
+        let model = load_vit_from_safetensors(&bytes, PrecisionMode::Fp32, &device)
+            .expect("failed to load lingbot_vits_f16.safetensors");
+
+        let mut input_data = vec![0.0f32; 3 * 224 * 224];
+        for (i, slot) in input_data.iter_mut().enumerate() {
+            *slot = ((i % 97) as f32 / 97.0) * 2.0 - 1.0;
+        }
+        let input = Tensor::<1>::from_floats(input_data.as_slice(), &device)
+            .reshape([1, 3, 224, 224]);
+        let patches = l2_normalize_patches(model.forward_patch_tokens(input));
+        assert_eq!(patches.dims(), [1, NUM_PATCHES, EMBED_DIM]);
+
+        let vec: Vec<f32> = patches.to_data().try_to_vec().expect("to_vec failed");
+        assert_eq!(vec.len(), NUM_PATCHES * EMBED_DIM);
+        assert!(vec.iter().all(|v| v.is_finite()), "non-finite output detected");
+
+        for p in 0..NUM_PATCHES {
+            let norm: f32 = vec[p * EMBED_DIM..(p + 1) * EMBED_DIM]
+                .iter()
+                .map(|x| x * x)
+                .sum::<f32>()
+                .sqrt();
+            assert!(
+                (norm - 1.0).abs() < 1e-4,
+                "patch {p} norm out of bounds: {norm}"
+            );
+        }
+
+        // Verify patch 0 and patch 98 are not identical (non-degenerate features).
+        let cos_0_98: f32 = vec[0..EMBED_DIM]
+            .iter()
+            .zip(&vec[98 * EMBED_DIM..99 * EMBED_DIM])
+            .map(|(a, b)| a * b)
+            .sum();
+        assert!(
+            cos_0_98 < 0.999,
+            "patch tokens appear degenerate (cos_0_98={cos_0_98})"
+        );
+    }
+}

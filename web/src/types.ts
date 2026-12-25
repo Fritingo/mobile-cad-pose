@@ -2,6 +2,18 @@ export type TrackingState = 'INIT' | 'TRACKING' | 'LOST';
 
 export type EnginePrecision = 'webgpu-f16' | 'webgpu-f32' | 'wasm-simd-f32' | 'mock';
 
+export type WeightLoadSource = 'indexeddb' | 'network' | 'none';
+
+export type InitProgressPhase = 'wasm' | 'cache' | 'download' | 'init' | 'ready' | 'fallback';
+
+export interface WorkerInitProgress {
+  phase: InitProgressPhase;
+  loadedBytes?: number;
+  totalBytes?: number;
+  detail?: string;
+  source?: WeightLoadSource;
+}
+
 export type UnitScale = 'mm' | 'cm' | 'm';
 
 export const UNIT_SCALE_FACTORS: Record<UnitScale, number> = {
@@ -58,7 +70,14 @@ export interface TemplateBankCache {
 }
 
 export interface WorkerRequestMap {
-  init: { modelUrl?: string; preferF16?: boolean };
+  init: {
+    modelUrl?: string;
+    modelUrls?: string[];
+    appBaseUrl?: string;
+    preferF16?: boolean;
+    cacheKey?: string;
+    forceRefresh?: boolean;
+  };
   extract_template_patches: { roiRgba: Uint8ClampedArray | Uint8Array };
   extract_template_patches_batch: { batchRgba: Uint8Array; batchSize: number };
   clear_templates: Record<string, never>;
@@ -93,6 +112,9 @@ export interface WorkerResponseMap {
     usingMock: boolean;
     backendInfo?: string;
     initError?: string;
+    weightSource?: WeightLoadSource;
+    weightBytes?: number;
+    loadedUrl?: string;
   };
   extract_template_patches: { tokens: Float32Array };
   extract_template_patches_batch: { tokens: Float32Array };
@@ -116,6 +138,14 @@ export interface WorkerResponse<M extends WorkerMethod = WorkerMethod> {
   result?: WorkerResponseMap[M];
   error?: string;
 }
+
+export interface WorkerProgressMessage {
+  type: 'progress';
+  id: number;
+  progress: WorkerInitProgress;
+}
+
+export type WorkerOutboundMessage = WorkerResponse | WorkerProgressMessage;
 
 export interface AutotestResult {
   passed: boolean;

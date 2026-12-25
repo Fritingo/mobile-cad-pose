@@ -1,7 +1,15 @@
 import type { EffectiveLayoutMode, LayoutPreference } from './layoutMode';
-import { DEMO_YOUTUBE_URL, TARGET_MODEL_PRESETS } from './presets';
+import { DEMO_YOUTUBE_URL, GITHUB_REPO_URL, TARGET_MODEL_PRESETS } from './presets';
 import type { OverlayVisibility } from './renderer';
-import type { AutotestResult, CameraIntrinsics, TrackingState, UnitScale } from './types';
+import type {
+  AutotestResult,
+  CameraIntrinsics,
+  TrackingState,
+  UnitScale,
+  WeightLoadSource,
+  WorkerInitProgress,
+} from './types';
+import { formatBytesMb, formatEngineLabel, formatEngineShortName } from './weightUtils';
 
 export type InputSource = 'demo' | 'camera' | 'upload_video';
 
@@ -27,6 +35,7 @@ export interface HudCallbacks {
   onForceRelocalize: () => void;
   onLayoutPreferenceChange: (pref: LayoutPreference) => void;
   onOverlayToggleChange: (next: Partial<OverlayToggleState>) => void;
+  onRetryWeights: (forceRefresh: boolean) => void;
 }
 
 function formatTime(sec: number): string {
@@ -46,18 +55,27 @@ function setAngleBar(el: HTMLElement, deg: number): void {
 export class PoseHud {
   private root: HTMLElement;
   private roiBox: HTMLElement;
+  private loaderEl: HTMLElement;
+  private loaderTitleEl: HTMLElement;
+  private loaderDetailEl: HTMLElement;
+  private loaderBarEl: HTMLElement;
   private noticeEl: HTMLElement;
   private noticeTextEl: HTMLElement;
+  private noticeRetryBtn: HTMLButtonElement;
   private autotestEl: HTMLElement;
+  private shortcutsPopover: HTMLElement;
+  private shortcutsBtn: HTMLButtonElement;
 
   // Desktop + shared state elements
   private stateEls: NodeListOf<HTMLElement>;
   private statusEls: NodeListOf<HTMLElement>;
   private bboxEls: NodeListOf<HTMLElement>;
+  private cacheInfoEls: NodeListOf<HTMLElement>;
   private metricVitEls: NodeListOf<HTMLElement>;
   private metricTrkEls: NodeListOf<HTMLElement>;
   private metricInlierEls: NodeListOf<HTMLElement>;
   private metricEngineEls: NodeListOf<HTMLElement>;
+  private mobileEngineBadgeEl: HTMLElement;
 
   private presetSelects: NodeListOf<HTMLSelectElement>;
   private unitSelects: NodeListOf<HTMLSelectElement>;
@@ -96,6 +114,7 @@ export class PoseHud {
   private isSeeking = false;
   private hudCollapsed = false;
   private sheetOpen = false;
+  private shortcutsOpen = false;
   private effectiveLayout: EffectiveLayoutMode = 'desktop';
   private overlayState: OverlayToggleState = {
     hologram: true,
@@ -121,9 +140,48 @@ export class PoseHud {
     this.root.innerHTML = /* html */ `
       <div id="roi-guide" class="roi-guide" data-tracking="false" data-hidden="false"></div>
 
-      <div id="hud-notice" class="hud-notice hud-interactive" role="status" aria-live="polite" data-visible="false">
-        <span id="hud-notice-text"></span>
-        <button id="hud-notice-dismiss" class="hud-notice-dismiss" type="button" aria-label="關閉提示">✕</button>
+      <!-- Non-blocking Model Weights & Engine Progress Pill -->
+      <div
+        id="hud-loader"
+        class="hud-loader"
+        data-testid="engine-loader"
+        data-visible="true"
+        data-indeterminate="true"
+        role="status"
+        aria-live="polite"
+      >
+        <div class="hud-loader-head">
+          <span class="hud-loader-title-wrap">
+            <span class="hud-loader-dot" aria-hidden="true"></span>
+            <span id="hud-loader-title" class="hud-loader-title">載入 WASM 引擎與模型權重...</span>
+          </span>
+          <span id="hud-loader-detail" class="hud-loader-detail mono-num">準備中</span>
+        </div>
+        <div class="hud-loader-track" aria-hidden="true">
+          <div id="hud-loader-bar" class="hud-loader-bar"></div>
+        </div>
+      </div>
+
+      <!-- Engine Notice Strip (dismissible + one-click Retry on fallback) -->
+      <div
+        id="hud-notice"
+        class="hud-notice hud-interactive"
+        data-testid="engine-notice"
+        role="status"
+        aria-live="polite"
+        data-visible="false"
+      >
+        <span id="hud-notice-text" class="hud-notice-text"></span>
+        <div class="hud-notice-actions">
+          <button
+            id="hud-notice-retry"
+            class="hud-notice-retry"
+            data-testid="retry-weights-btn"
+            type="button"
+            hidden
+          >重試載入</button>
+          <button id="hud-notice-dismiss" class="hud-notice-dismiss" type="button" aria-label="關閉提示">✕</button>
+        </div>
       </div>
 
       <!-- Hidden file inputs shared by Desktop & Mobile -->
@@ -138,9 +196,9 @@ export class PoseHud {
             <div class="hud-top-row" style="margin-bottom:8px;">
               <span class="hud-brand">CAD 6-DoF Pose</span>
               <div class="hud-segmented" role="group" aria-label="介面模式切換">
-                <button data-layout-pref="auto" class="hud-seg-btn hud-layout-btn" type="button" aria-pressed="true">自動</button>
-                <button data-layout-pref="desktop" class="hud-seg-btn hud-layout-btn" type="button" aria-pressed="false">電腦</button>
-                <button data-layout-pref="mobile" class="hud-seg-btn hud-layout-btn" type="button" aria-pressed="false">手機</button>
+                <button data-layout-pref="auto" class="hud-seg-btn hud-layout-btn" type="button" aria-pressed="true" title="依視窗大小自動切換">自動</button>
+                <button data-layout-pref="desktop" class="hud-seg-btn hud-layout-btn" type="button" aria-pressed="false" title="強制電腦介面">電腦</button>
+                <button data-layout-pref="mobile" class="hud-seg-btn hud-layout-btn" type="button" aria-pressed="false" title="強制手機介面">手機</button>
               </div>
             </div>
 
@@ -161,13 +219,22 @@ export class PoseHud {
             <div class="hud-metrics-grid mono-num">
               <div class="hud-metric-item"><span class="hud-metric-label">ViT</span><span class="metric-vit">-- ms</span></div>
               <div class="hud-metric-item"><span class="hud-metric-label">Track</span><span class="metric-trk">-- ms</span></div>
-              <div class="hud-metric-item"><span class="hud-metric-label">Inliers</span><span class="metric-inliers">-- (--%)</span></div>
-              <div class="hud-metric-item"><span class="hud-metric-label">Engine</span><span class="metric-engine">--</span></div>
+              <div class="hud-metric-item hud-metric-item-wide"><span class="hud-metric-label">Inliers</span><span class="metric-inliers">-- (--%)</span></div>
+              <div class="hud-metric-item hud-metric-item-wide"><span class="hud-metric-label">Engine</span><span class="metric-engine hud-engine-pill" data-engine="loading">Loading...</span></div>
+            </div>
+
+            <div class="hud-cache-row">
+              <span class="hud-cache-text mono-num">權重載入中...</span>
+              <button type="button" class="hud-inline-action btn-refresh-weights" title="清除快取並重新下載模型權重">重新載入</button>
             </div>
 
             <div class="hud-meta-footer">
               <span class="hud-bbox-text mono-num">BBox: --</span>
-              <a href="${DEMO_YOUTUBE_URL}" target="_blank" rel="noopener noreferrer" class="hud-link">示範來源 ↗</a>
+              <span class="hud-footer-links">
+                <a href="${DEMO_YOUTUBE_URL}" target="_blank" rel="noopener noreferrer" class="hud-link">示範來源 ↗</a>
+                <span class="hud-sep" aria-hidden="true">·</span>
+                <a href="${GITHUB_REPO_URL}" target="_blank" rel="noopener noreferrer" class="hud-link">GitHub ↗</a>
+              </span>
             </div>
           </div>
         </div>
@@ -241,8 +308,8 @@ export class PoseHud {
             <div class="hud-trans-readout mono-num pose-trans">X 0.0 · Y 0.0 · Z 0.0 cm</div>
 
             <div class="hud-btn-row">
-              <button type="button" class="hud-btn hud-btn-primary btn-zero-pose">歸零角度</button>
-              <button type="button" class="hud-btn hud-btn-secondary btn-reset-zero">重置</button>
+              <button type="button" class="hud-btn hud-btn-primary btn-zero-pose" title="以目前姿態設為原點 (快捷鍵 0)">歸零角度</button>
+              <button type="button" class="hud-btn hud-btn-secondary btn-reset-zero" title="恢復世界座標角度">重置</button>
             </div>
           </div>
         </div>
@@ -250,9 +317,18 @@ export class PoseHud {
 
       <!-- Desktop Bottom Playback Dock -->
       <div class="hud-dock-wrap">
-        <button id="hud-collapse-btn" class="hud-collapse-btn hud-interactive" type="button" aria-expanded="true">▾ 隱藏控制列 (H)</button>
+        <div id="hud-shortcuts-popover" class="hud-shortcuts-popover hud-interactive" data-open="false" role="tooltip">
+          <span><kbd>Space</kbd> 播放/暫停</span>
+          <span><kbd>R</kbd> 立即重定位</span>
+          <span><kbd>0</kbd> 歸零角度</span>
+          <span><kbd>H</kbd> 隱藏控制列</span>
+        </div>
+        <div class="hud-dock-controls">
+          <button id="hud-collapse-btn" class="hud-collapse-btn hud-interactive" type="button" aria-expanded="true" title="隱藏或顯示介面 (快捷鍵 H)">▾ 隱藏控制列 (H)</button>
+          <button id="hud-shortcuts-btn" class="hud-collapse-btn hud-shortcuts-btn hud-interactive" type="button" aria-expanded="false" aria-controls="hud-shortcuts-popover" title="顯示鍵盤快捷鍵說明">?</button>
+        </div>
         <div id="hud-video-bar" class="hud-video-bar hud-interactive">
-          <button type="button" class="hud-btn hud-btn-primary vid-play-btn" style="flex:0 0 auto; min-width:60px;">暫停</button>
+          <button type="button" class="hud-btn hud-btn-primary vid-play-btn" style="flex:0 0 auto; min-width:60px;" title="播放 / 暫停 (Space)">暫停</button>
           <input class="hud-seek vid-seek" type="range" min="0" max="100" step="0.05" value="0" aria-label="影片時間軸" />
           <span class="hud-time mono-num vid-time">0:00 / 0:00</span>
           <div class="hud-speed-group" role="group" aria-label="播放速度">
@@ -260,7 +336,7 @@ export class PoseHud {
             <button data-rate="0.5" class="hud-speed-btn" type="button" aria-pressed="false">0.5x</button>
             <button data-rate="1" class="hud-speed-btn" type="button" aria-pressed="true">1x</button>
           </div>
-          <button type="button" class="hud-btn hud-btn-teal btn-reloc-now" style="flex:0 0 auto;">立即重定位</button>
+          <button type="button" class="hud-btn hud-btn-teal btn-reloc-now" style="flex:0 0 auto;" title="強制重新執行 ViT 全域定位 (快捷鍵 R)">立即重定位</button>
         </div>
       </div>
 
@@ -268,7 +344,7 @@ export class PoseHud {
       <header class="hud-mobile-top" data-testid="mobile-hud">
         <div class="hud-mobile-top-info">
           <span class="hud-state-text" data-state="INIT">INIT</span>
-          <span class="hud-sep" aria-hidden="true">·</span>
+          <span id="hud-mobile-engine" class="hud-engine-pill hud-mobile-engine-badge mono-num" data-engine="loading">Loading</span>
           <span id="hud-mobile-model" class="hud-mobile-model-name">PS5 DualSense 搖桿</span>
         </div>
         <div class="hud-mobile-top-actions">
@@ -386,8 +462,12 @@ export class PoseHud {
             <div class="hud-metrics-grid mono-num">
               <div class="hud-metric-item"><span class="hud-metric-label">ViT</span><span class="metric-vit">-- ms</span></div>
               <div class="hud-metric-item"><span class="hud-metric-label">Track</span><span class="metric-trk">-- ms</span></div>
-              <div class="hud-metric-item"><span class="hud-metric-label">Inliers</span><span class="metric-inliers">-- (--%)</span></div>
-              <div class="hud-metric-item"><span class="hud-metric-label">Engine</span><span class="metric-engine">--</span></div>
+              <div class="hud-metric-item hud-metric-item-wide"><span class="hud-metric-label">Inliers</span><span class="metric-inliers">-- (--%)</span></div>
+              <div class="hud-metric-item hud-metric-item-wide"><span class="hud-metric-label">Engine</span><span class="metric-engine hud-engine-pill" data-engine="loading">Loading...</span></div>
+            </div>
+            <div class="hud-cache-row">
+              <span class="hud-cache-text mono-num">權重載入中...</span>
+              <button type="button" class="hud-inline-action btn-refresh-weights">重新載入</button>
             </div>
             <div class="hud-bbox-text mono-num" style="font-size:11px; color:var(--text-muted);">BBox: --</div>
 
@@ -404,6 +484,11 @@ export class PoseHud {
                 <button type="button" class="hud-btn hud-btn-secondary cal-reset-btn" style="min-height:40px;">自動</button>
               </div>
             </details>
+
+            <div class="hud-meta-footer">
+              <a href="${DEMO_YOUTUBE_URL}" target="_blank" rel="noopener noreferrer" class="hud-link">示範來源 ↗</a>
+              <a href="${GITHUB_REPO_URL}" target="_blank" rel="noopener noreferrer" class="hud-link">GitHub ↗</a>
+            </div>
           </div>
         </div>
       </section>
@@ -413,17 +498,26 @@ export class PoseHud {
 
     // Query references
     this.roiBox = this.root.querySelector('#roi-guide')!;
+    this.loaderEl = this.root.querySelector('#hud-loader')!;
+    this.loaderTitleEl = this.root.querySelector('#hud-loader-title')!;
+    this.loaderDetailEl = this.root.querySelector('#hud-loader-detail')!;
+    this.loaderBarEl = this.root.querySelector('#hud-loader-bar')!;
     this.noticeEl = this.root.querySelector('#hud-notice')!;
     this.noticeTextEl = this.root.querySelector('#hud-notice-text')!;
+    this.noticeRetryBtn = this.root.querySelector('#hud-notice-retry')!;
     this.autotestEl = this.root.querySelector('#hud-autotest')!;
+    this.shortcutsPopover = this.root.querySelector('#hud-shortcuts-popover')!;
+    this.shortcutsBtn = this.root.querySelector('#hud-shortcuts-btn')!;
 
     this.stateEls = this.root.querySelectorAll('.hud-state-text');
     this.statusEls = this.root.querySelectorAll('.hud-status-text');
     this.bboxEls = this.root.querySelectorAll('.hud-bbox-text');
+    this.cacheInfoEls = this.root.querySelectorAll('.hud-cache-text');
     this.metricVitEls = this.root.querySelectorAll('.metric-vit');
     this.metricTrkEls = this.root.querySelectorAll('.metric-trk');
     this.metricInlierEls = this.root.querySelectorAll('.metric-inliers');
     this.metricEngineEls = this.root.querySelectorAll('.metric-engine');
+    this.mobileEngineBadgeEl = this.root.querySelector('#hud-mobile-engine')!;
 
     this.presetSelects = this.root.querySelectorAll('.hud-preset-select');
     this.unitSelects = this.root.querySelectorAll('.hud-unit-select');
@@ -479,7 +573,23 @@ export class PoseHud {
     });
 
     this.root.querySelector('#hud-notice-dismiss')?.addEventListener('click', () => {
-      this.noticeEl.dataset.visible = 'false';
+      this.hideNotice();
+    });
+
+    this.noticeRetryBtn.addEventListener('click', () => {
+      callbacks.onRetryWeights(false);
+    });
+
+    this.root.querySelectorAll('.btn-refresh-weights').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        callbacks.onRetryWeights(true);
+      });
+    });
+
+    this.shortcutsBtn.addEventListener('click', () => {
+      this.shortcutsOpen = !this.shortcutsOpen;
+      this.shortcutsPopover.dataset.open = String(this.shortcutsOpen);
+      this.shortcutsBtn.setAttribute('aria-expanded', String(this.shortcutsOpen));
     });
 
     this.tabButtons.forEach((btn) => {
@@ -655,6 +765,11 @@ export class PoseHud {
     document.body.dataset.hudCollapsed = String(collapsed);
     this.collapseBtn.setAttribute('aria-expanded', String(!collapsed));
     this.collapseBtn.textContent = collapsed ? '▴ 顯示控制列 (H)' : '▾ 隱藏控制列 (H)';
+    if (collapsed && this.shortcutsOpen) {
+      this.shortcutsOpen = false;
+      this.shortcutsPopover.dataset.open = 'false';
+      this.shortcutsBtn.setAttribute('aria-expanded', 'false');
+    }
   }
 
   toggleHudCollapsed(): void {
@@ -708,19 +823,109 @@ export class PoseHud {
     this.roiBox.style.height = size;
   }
 
-  showMockWarning(_initError?: string): void {
-    this.noticeEl.dataset.tone = 'sim';
-    this.noticeEl.dataset.visible = 'true';
-    this.noticeTextEl.textContent =
-      '預覽模擬模式：未載入本機 WASM 權重，目前顯示即時 6-DoF 預覽姿態。';
+  setLoadingProgress(progress: WorkerInitProgress): void {
+    this.loaderEl.dataset.visible = 'true';
+    this.loaderEl.dataset.phase = progress.phase;
+
+    if (progress.phase === 'wasm') {
+      this.loaderTitleEl.textContent = progress.detail || '載入 WASM 引擎模組...';
+      this.loaderDetailEl.textContent = 'WASM';
+      this.loaderEl.dataset.indeterminate = 'true';
+      this.loaderBarEl.style.width = '28%';
+      return;
+    }
+
+    if (progress.phase === 'cache') {
+      this.loaderTitleEl.textContent = progress.detail || '檢查本機 IndexedDB 權重快取...';
+      this.loaderDetailEl.textContent = '快取';
+      this.loaderEl.dataset.indeterminate = 'true';
+      this.loaderBarEl.style.width = '40%';
+      return;
+    }
+
+    if (progress.phase === 'download') {
+      const loaded = progress.loadedBytes ?? 0;
+      const total = progress.totalBytes ?? 0;
+      this.loaderTitleEl.textContent = progress.detail || '下載模型權重 (LingBot-ViT-S)';
+      if (total > 0) {
+        const pct = Math.min(100, Math.round((loaded / total) * 100));
+        this.loaderDetailEl.textContent = `${formatBytesMb(loaded)} / ${formatBytesMb(total)} · ${pct}%`;
+        this.loaderEl.dataset.indeterminate = 'false';
+        this.loaderBarEl.style.width = `${Math.max(3, pct)}%`;
+      } else {
+        this.loaderDetailEl.textContent = formatBytesMb(loaded);
+        this.loaderEl.dataset.indeterminate = 'true';
+        this.loaderBarEl.style.width = '50%';
+      }
+      return;
+    }
+
+    if (progress.phase === 'init') {
+      const sizeStr = progress.totalBytes ? formatBytesMb(progress.totalBytes) : '';
+      this.loaderTitleEl.textContent =
+        progress.source === 'indexeddb'
+          ? '快取命中 · 初始化推論引擎...'
+          : '初始化 WebGPU / WASM SIMD 引擎...';
+      this.loaderDetailEl.textContent =
+        progress.source === 'indexeddb' ? `快取 ${sizeStr}`.trim() : '編譯中';
+      this.loaderEl.dataset.indeterminate = 'true';
+      this.loaderBarEl.style.width = '92%';
+      return;
+    }
+
+    if (progress.phase === 'ready') {
+      this.loaderTitleEl.textContent = progress.detail || '推論引擎就緒';
+      this.loaderDetailEl.textContent = '100%';
+      this.loaderEl.dataset.indeterminate = 'false';
+      this.loaderBarEl.style.width = '100%';
+    }
   }
 
-  showCpuBackendNotice(backendInfo?: string): void {
+  hideLoadingProgress(): void {
+    this.loaderEl.dataset.visible = 'false';
+  }
+
+  setWeightCacheInfo(
+    source: WeightLoadSource | 'loading',
+    weightBytes?: number,
+    backendInfo?: string,
+  ): void {
+    let text = '權重載入中...';
+    if (source === 'indexeddb') {
+      text = `權重快取命中 (IndexedDB · ${weightBytes ? formatBytesMb(weightBytes) : '--'})`;
+    } else if (source === 'network') {
+      text = `已下載並快取 (${weightBytes ? formatBytesMb(weightBytes) : '--'})`;
+    } else if (source === 'none') {
+      text = '未載入真實權重 (模擬模式)';
+    }
+    this.cacheInfoEls.forEach((el) => {
+      el.textContent = text;
+      if (backendInfo) {
+        el.title = backendInfo;
+      }
+    });
+  }
+
+  hideNotice(): void {
+    this.noticeEl.dataset.visible = 'false';
+  }
+
+  showMockWarning(initError?: string): void {
+    this.noticeEl.dataset.tone = 'sim';
+    this.noticeEl.dataset.visible = 'true';
+    this.noticeRetryBtn.hidden = false;
+    this.noticeEl.title = initError ?? '';
+    this.noticeTextEl.textContent =
+      '預覽模擬模式：真實權重載入失敗，目前顯示即時 6-DoF 預覽姿態。';
+  }
+
+  showCpuBackendNotice(backendInfo?: string, weightSource?: WeightLoadSource): void {
     this.noticeEl.dataset.tone = 'cpu';
     this.noticeEl.dataset.visible = 'true';
-    this.noticeTextEl.textContent = backendInfo
-      ? `WASM SIMD CPU — WebGPU 不可用，已自動切換真實 CPU 推論 (${backendInfo})`
-      : 'WASM SIMD CPU — WebGPU 不可用，已自動切換真實 CPU 推論';
+    this.noticeRetryBtn.hidden = true;
+    this.noticeEl.title = backendInfo ?? '';
+    const cacheTag = weightSource === 'indexeddb' ? ' · IndexedDB 快取' : '';
+    this.noticeTextEl.textContent = `WASM SIMD CPU — WebGPU 不可用，已自動啟用真實 CPU 推論${cacheTag}`;
   }
 
   setTrackingVisualState(state: TrackingState): void {
@@ -824,19 +1029,25 @@ export class PoseHud {
     inlierRatio: number;
     precision: string;
     templateCount: number;
+    loading?: boolean;
   }): void {
     this.setTrackingVisualState(opts.state);
 
-    const vitStr = `${opts.vitMs.toFixed(1)} ms`;
-    const trkStr = `${opts.trackMs.toFixed(1)} ms`;
+    const vitStr = opts.vitMs > 0 ? `${opts.vitMs.toFixed(1)} ms` : '-- ms';
+    const trkStr = opts.trackMs > 0 ? `${opts.trackMs.toFixed(1)} ms` : '-- ms';
     const pct = Math.round(opts.inlierRatio * 100);
-    const inlierStr = `${opts.inliers} (${pct}%)`;
-    const engineLabel =
-      opts.precision === 'mock' ? `sim · ${opts.templateCount}v` : `${opts.precision} · ${opts.templateCount}v`;
+    const inlierStr = opts.inliers > 0 ? `${opts.inliers} (${pct}%)` : '-- (--%)';
+    const engineLabel = formatEngineLabel(opts.precision, opts.templateCount, opts.loading);
+    const engineShort = formatEngineShortName(opts.precision, opts.loading);
+    const engineKey = opts.loading && (!opts.precision || opts.precision === '--')
+      ? 'loading'
+      : opts.precision;
 
-    const sig = `${vitStr}|${trkStr}|${inlierStr}|${engineLabel}`;
+    const sig = `${vitStr}|${trkStr}|${inlierStr}|${engineLabel}|${engineKey}`;
     if (sig === this.lastMetricsSig) return;
     this.lastMetricsSig = sig;
+
+    document.body.dataset.engine = engineKey;
 
     this.metricVitEls.forEach((el) => {
       el.textContent = vitStr;
@@ -849,7 +1060,10 @@ export class PoseHud {
     });
     this.metricEngineEls.forEach((el) => {
       el.textContent = engineLabel;
+      el.dataset.engine = engineKey;
     });
+    this.mobileEngineBadgeEl.textContent = engineShort;
+    this.mobileEngineBadgeEl.dataset.engine = engineKey;
   }
 
   showAutotestResult(res: AutotestResult): void {
